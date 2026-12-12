@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
 require "ctx_cli/command"
 require "ctx_cli/options"
 require "ctx_cli/input"
@@ -12,6 +13,8 @@ module Vxlan
   module CLI
     # 离线解析显式提供的文件或 stdin，不自行假定传输完整。
     class Parse
+      include SafeInspection
+
       # 注入标准流，便于在宿主测试中验证无需网络的行为。
       def initialize(out: $stdout, error: $stderr, input: $stdin, command: "vxlan parse")
         @out, @error, @input, @command = out, error, input, command

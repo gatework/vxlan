@@ -1,12 +1,15 @@
 # frozen_string_literal: true
 
+require_relative "safe_inspection"
 require "ipaddr"
 require "ctx_parser/immutable"
 
 module Vxlan
   # 单设备 SVI 网段索引；按 VRF 和地址族查重叠，保留接口顺序和重复来源。
   class SubnetIndex
-    Entry = Data.define(:interface, :vni, :address, :position, :first, :prefix)
+    include SafeInspection
+
+    Entry = Data.define(:interface, :vni, :address, :position, :network_start, :prefix_length)
     private_constant :Entry
 
     # 仅保存查询所需的独立事实；未解析地址不能作为无重叠证据。
@@ -30,8 +33,8 @@ module Vxlan
       end
       @groups = groups.transform_values do |families|
         families.transform_values do |entries|
-          prefixes = entries.group_by(&:prefix).transform_values { |rows| rows.group_by(&:first).transform_values(&:freeze).freeze }
-          { ordered: entries.sort_by(&:first).freeze, prefixes: prefixes.freeze }.freeze
+          prefixes = entries.group_by(&:prefix_length).transform_values { |rows| rows.group_by(&:network_start).transform_values(&:freeze).freeze }
+          { ordered: entries.sort_by(&:network_start).freeze, prefixes: prefixes.freeze }.freeze
         end.freeze
       end.freeze
       @invalid = invalid.transform_values(&:freeze).freeze
@@ -59,7 +62,7 @@ module Vxlan
     # 非法地址只在相关查询中重新拒绝，不能让另一 VRF 的未使用事实改变原有边界。
     def parse_network(address)
       IPAddr.new(address)
-    rescue ArgumentError
+    rescue IPAddr::Error
       nil
     end
 
@@ -67,8 +70,8 @@ module Vxlan
     def overlapping(group, network)
       first, last = network.to_i, network.to_range.last.to_i
       ordered = group.fetch(:ordered)
-      left = ordered.bsearch_index { |entry| entry.first >= first } || ordered.size
-      right = ordered.bsearch_index { |entry| entry.first > last } || ordered.size
+      left = ordered.bsearch_index { |entry| entry.network_start >= first } || ordered.size
+      right = ordered.bsearch_index { |entry| entry.network_start > last } || ordered.size
       entries = ordered[left...right]
       width = network.ipv4? ? 32 : 128
       group.fetch(:prefixes).each do |prefix, subnets|

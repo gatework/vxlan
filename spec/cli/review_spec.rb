@@ -8,6 +8,31 @@ require "stringio"
 require "digest"
 
 RSpec.describe "Vxlan offline review" do
+  it "rejects an explicitly empty or false Fabric policy before publishing anything" do
+    Dir.mktmpdir do |root|
+      Dir.mkdir(File.join(root, "evidence"))
+      File.write(File.join(root, "evidence", "leaf.json"), JSON.generate(schema_version: 4, kind: "collection", target: { name: "leaf", host: "192.0.2.1" }, status: "failed", snapshot: nil))
+      policy = File.join(root, "policy.yml")
+      [ "", "null\n", "false\n" ].each do |text|
+        File.write(policy, text)
+        args = [ "review", "--batch", root, "--fabric-policy", policy, "--scripts" ]
+        expect(Vxlan::CLI.run(args, out: StringIO.new, error: StringIO.new)).to eq(2)
+        expect(File).not_to exist(File.join(root, "reviews"))
+      end
+    end
+  end
+
+  it "renders an absent rule projection explicitly even alongside a verified version" do
+    Dir.mktmpdir do |root|
+      rule = { "action" => "permit", "expression" => "ip any any" }
+      rows = [ { host: "192.0.2.1", entries: [ rule ], semantics: [ rule ], policy: { "rules" => [ rule ] } },
+        { host: "192.0.2.2", entries: [], semantics: nil, policy: nil } ]
+      audit = { findings: [ { fabric: "test", code: "fabric_acl_content", title: "ACL diff", evidence: rows } ] }
+      text = Vxlan::CLI::Report.new(root).fabric_text(audit, [])
+      expect(text).to include("permit ip any any", "Rules unverified")
+    end
+  end
+
   it "rejects oversized source documents before creating reports" do
     require "ctx_cli/input"
     stub_const("CtxCli::Input::MAX_BYTES", 32)
@@ -111,6 +136,9 @@ RSpec.describe "Vxlan offline review" do
         end
         if scripts
           plan = plans.first
+          selected = CtxRunner::Evidence.plan(batch_plan, item: batch_plan.fetch("changes").keys.first, platform: "cisco_nxos")
+          expect(selected).to eq(plan)
+          expect(selected.fetch("target").fetch("host")).to eq(hosts.last)
           expect(plan["commands"]).to eq(Vxlan::ChangePlan.build(plan["change"]).commands)
           expect(plan["source_sha256"]).to eq(Digest::SHA256.file(plan["source"]).hexdigest)
           expect(File.read(File.join(generated, "devices", "leaf1-192.0.2.2.txt"))).to include("--item #{batch_plan['changes'].keys.first}")
@@ -133,11 +161,11 @@ RSpec.describe "Vxlan offline review" do
     [
       { target: { name: "leaf", host: "2001:0db8:0::1" }, status: "failed", snapshot: nil },
       { target: { name: "leaf", host: "192.0.2.1/32" }, status: "failed", snapshot: nil },
-      { target: { name: "leaf", host: "192.0.2.1" }, status: "complete", snapshot: { collection_status: "complete", observed_at: "2026-10-29T00:00:00.000000Z", target: { host: "192.0.2.2" }, observations: {} } }
+      { target: { name: "leaf", host: "192.0.2.1" }, status: "not_requested", snapshot: { collection_status: "not_requested", observed_at: "2026-10-29T00:00:00.000000Z", target: { host: "192.0.2.2" }, observations: {} } }
     ].each do |document|
       Dir.mktmpdir do |root|
         Dir.mkdir(File.join(root, "evidence"))
-        File.write(File.join(root, "evidence", "leaf.json"), JSON.generate(document))
+        File.write(File.join(root, "evidence", "leaf.json"), JSON.generate(document.merge(schema_version: 4, kind: "collection")))
         expect(Vxlan::CLI.run([ "review", "--batch", root ], out: StringIO.new, error: StringIO.new)).to eq(2)
         expect(Dir[File.join(root, "reviews", "*")]).to be_empty
       end
@@ -181,7 +209,7 @@ RSpec.describe "Vxlan offline review" do
   it "automatically includes advice in new collection reports" do
     Dir.mktmpdir do |root|
       report = Vxlan::CLI::Report.new(File.join(root, "out"))
-      report.write({ target: { "name" => "LEAF", "host" => "192.0.2.1", "platform" => "h3c_wireless" }, status: :failed, dimensions: {} })
+      report.write({ target: { "name" => "LEAF", "host" => "192.0.2.1", "platform" => "cisco_nxos" }, status: :failed })
       document = JSON.parse(File.read(Dir[File.join(report.directory, "evidence", "*.json")].fetch(0)))
       expect(document.fetch("recommendations")).to include("review_only" => true)
       expect(Dir[File.join(report.directory, "devices", "*.txt")].size).to eq(1)
@@ -199,7 +227,12 @@ RSpec.describe "Vxlan offline review" do
   end
 
   it "rejects malformed Fabric inputs before publishing reports" do
-    [ { interfaces: { "Vlan8" => "private-value" } }, { interfaces: { "Vlan8" => { addresses: nil } } }, { acls: { protect: [ { sequence: "private-value" } ] } },
+    rule = { sequence: 10, action: "deny", expression: "ip any any" }
+    [ { acls: { protect: [ rule, rule ] } }, { acls: { protect: [ rule.merge(sequence: 0) ] } },
+      { vlan_vnis: { "8" => "10008" } }, { vlan_vnis: { "8suffix" => 10008 } }, { vlan_vnis: { "4095" => nil } },
+      { nve: { members: { "0x10" => { associate_vrf: false } } } }, { evpn: { "010008" => { type: "l2" } } },
+      { bgp: [] }, { vrfs: { tenant: { vni: "10008" } } }, { vrfs: { tenant: { route_targets: "private-value" } } },
+      { interfaces: { "Vlan8" => "private-value" } }, { interfaces: { "Vlan8" => { addresses: nil } } }, { acls: { protect: [ { sequence: "private-value" } ] } },
       { address_groups: "private-value" }, { address_groups: { admins: [ "private-value" ] } } ].each do |record|
       Dir.mktmpdir do |root|
         Dir.mkdir(File.join(root, "evidence"))
@@ -207,8 +240,29 @@ RSpec.describe "Vxlan offline review" do
         error = StringIO.new
         expect(Vxlan::CLI.run([ "review", "--batch", root ], error: error, out: StringIO.new)).to eq(2)
         expect(error.string).not_to include("private-value")
-        expect(Dir[File.join(root, "reviews", "*", "summary.json")]).to be_empty
+        expect(File).not_to exist(File.join(root, "reviews"))
       end
+    end
+  end
+
+  it "rejects a corrupted VNI key before opening a batch even when the malformed table is only used in Fabric review" do
+    Dir.mktmpdir do |root|
+      Dir.mkdir(File.join(root, "evidence"))
+      hosts = %w[192.0.2.1 192.0.2.2]
+      policy = File.join(root, "policy.yml")
+      File.write(policy, YAML.dump("fabrics" => { "test" => { "leaves" => hosts } }))
+      hosts.each_with_index do |host, index|
+        key = index.zero? ? "10008" : "private-value"
+        config = { review_status: "complete", nve: { members: { key => { associate_vrf: false } } } }
+        snapshot = { collection_status: "complete", observed_at: "2026-10-29T00:00:00.000000Z", target: { host: host, platform: "cisco_nxos" },
+          observations: { configuration: { name: "configuration", status: "complete", records: [ config ], issues: [] } } }
+        File.write(File.join(root, "evidence", "leaf#{index}.json"), JSON.generate(schema_version: 4, kind: "collection", target: { name: "leaf", host: host, platform: "cisco_nxos" }, status: "complete", snapshot: snapshot))
+      end
+      error = StringIO.new
+      status = Vxlan::CLI.run([ "review", "--batch", root, "--fabric-policy", policy ], error: error, out: StringIO.new)
+      expect(status).to eq(2)
+      expect(error.string).not_to include("private-value")
+      expect(File).not_to exist(File.join(root, "reviews"))
     end
   end
 
@@ -236,7 +290,7 @@ RSpec.describe "Vxlan offline review" do
   end
   it "exports configuration drafts only when explicitly requested" do
     Dir.mktmpdir do |root|
-      document = { "schema_version" => 4, "kind" => "collection", "target" => { "host" => "192.0.2.1", "name" => "test" }, "snapshot" => nil }
+      document = { "schema_version" => 4, "kind" => "collection", "target" => { "host" => "192.0.2.1", "name" => "test" }, "status" => "failed", "snapshot" => nil }
       advice = { target: document["target"], items: [ { code: "test", scope: "test", title: "test", status: "candidate", evidence: {}, prerequisites: [], blockers: [], commands: [ "configuration-command" ], rollback: [ "rollback-command" ], verify: [], references: [] } ], counts: { "candidate" => 1 } }
       plain = Vxlan::CLI::Report.new(File.join(root, "plain"))
       plain.write_review(document, basename: "test", source: "test", source_sha256: "a" * 64, advice: advice)

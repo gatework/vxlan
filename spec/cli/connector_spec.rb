@@ -19,7 +19,8 @@ RSpec.describe Vxlan::CLI::Connector do
           print "LEAF#"
         end
       PROGRAM
-      [ RbConfig.ruby, "--disable-gems", "-e", program ]
+      # 设备模拟器只需 Ruby 核心，避免重复加载宿主 Bundler 消耗登录超时。
+      [ RbConfig.ruby, "--disable=rubyopt,gems", "-e", program ]
     end
   end
 
@@ -62,6 +63,25 @@ RSpec.describe Vxlan::CLI::Connector do
       expect(snapshot).to be_complete
       expect(native).to be_connected
     end
+  end
+
+  it "keeps the endpoint and login options supplied before opening a local PTY" do
+    device = { "host" => +"192.0.2.10" }
+    settings = { username: +"fixture-user", port: 22, command_timeout: 2, login_timeout: 2 }
+    transport = FixtureTransport.new(Net::Connector::Configuration.new(host: device.fetch("host"), **settings))
+    settings[:transport] = transport
+    connector = described_class.new(device, settings)
+    device.fetch("host").replace("192.0.2.99")
+    settings.fetch(:username).replace("other-user")
+    settings[:port] = 2200
+    connector.open do |native|
+      expect(native.configuration).to have_attributes(host: "192.0.2.10", username: "fixture-user", port: 22)
+    end
+  end
+
+  it "rejects an SSH host that disagrees with the selected device before opening a session" do
+    expect { described_class.new({ "host" => "192.0.2.10" }, host: "192.0.2.11") }.to raise_error(ArgumentError)
+    expect { described_class.new({}, host: "192.0.2.11") }.to raise_error(KeyError)
   end
 
   [ :close, :with_operation ].each do |finalizer|

@@ -31,14 +31,14 @@ module Vxlan
               row[:priority] = row[:priority].to_i
               unless ip_address?(row[:router_id]) && ip_address?(row[:neighbor_address]) && (0..255).cover?(row[:priority]) &&
                 row[:state].match?(/\A(?:DOWN|ATTEMPT|INIT|2WAY|EXSTART|EXCHANGE|LOADING|FULL)\/(?:\s*(?:DR|BDR|DROTHER|-))\z/i)
-                unparsed_records(number)
+                record_unparsed_row(number)
                 next
               end
               state, role = row[:state].downcase.delete(" ").split("/", 2)
               @rows << row.merge(state: state == "2way" ? :two_way : state.to_sym,
                 neighbor_role: role == "-" ? :unknown : role.to_sym)
             else
-              unparsed_records(number)
+              record_unparsed_row(number)
             end
           end
           totals.each { |count| count_mismatch(count, @rows.size) }

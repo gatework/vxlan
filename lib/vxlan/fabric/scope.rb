@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
 require "ipaddr"
 require "ctx_parser/immutable"
 
@@ -7,6 +8,8 @@ module Vxlan
   module Fabric
     # Fabric 与角色是业务边界，名称和地址相似不能替代显式成员声明。
     class Scope
+      include SafeInspection
+
       ROLES = %w[leaves borders spines].freeze
       attr_reader :groups
 

@@ -24,7 +24,7 @@ module Vxlan
               @rows << FIELDS.zip(match.captures).to_h.merge(state: match[3].downcase,
                 router_mac: match[6].casecmp?("n/a") ? nil : match[6])
             else
-              unparsed_records(number)
+              record_unparsed_row(number)
             end
           end
         end

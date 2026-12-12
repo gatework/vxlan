@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "ipaddr"
+require_relative "../syntax"
+
 module Vxlan
   module CiscoNxos
     module Syntax
@@ -8,20 +11,20 @@ module Vxlan
         private
 
         # 解析支持的路由作用域及协议关系。
-        def routing(block, protocol, context = :process, family: nil, parent: nil)
+        def routing(block, protocol:, context: :process, family: nil, parent: nil)
           values = { vrfs: {}, neighbors: {}, templates: {}, address_families: {}, redistribute: [] }
           neighbor_keys = {}
           analyze_children(block) do |child|
-            next issue(child) unless routing_leaf?(child.text, protocol, context, family, parent)
+            next issue(child) unless routing_setting_allowed?(child.text, protocol: protocol, context: context, family: family, parent: parent)
 
             case child.text
-            when /\Avrf (\S+)\z/ then routing_scope(values, :vrfs, $1, child, protocol, context)
-            when /\Atemplate peer (\S+)\z/ then routing_scope(values, :templates, $1, child, protocol, context)
-            when /\Aneighbor (\S+)\z/ then routing_scope(values, :neighbors, $1, child, protocol, context, neighbor_keys: neighbor_keys)
-            when /\Aaddress-family (.+)\z/ then routing_scope(values, :address_families, $1, child, protocol, context)
+            when /\Avrf (\S+)\z/ then routing_scope(child, values, kind: :vrfs, name: $1, protocol: protocol, context: context)
+            when /\Atemplate peer (\S+)\z/ then routing_scope(child, values, kind: :templates, name: $1, protocol: protocol, context: context)
+            when /\Aneighbor (\S+)\z/ then routing_scope(child, values, kind: :neighbors, name: $1, protocol: protocol, context: context, neighbor_keys: neighbor_keys)
+            when /\Aaddress-family (.+)\z/ then routing_scope(child, values, kind: :address_families, name: $1, protocol: protocol, context: context)
             when /\Arouter-id (\S+)\z/
               router_id = ip_address($1)
-              raise ArgumentError unless IPAddr.new(router_id).ipv4?
+              raise InvalidValue unless IPAddr.new(router_id).ipv4?
 
               assign(values, :router_id, router_id, child)
             when /\Aremote-as (\S+)\z/
@@ -67,7 +70,7 @@ module Vxlan
         end
 
         # 已建模叶子必须位于其使用方作用域，不能只因文字可解析就接受事实。
-        def routing_leaf?(text, protocol, context, family, parent)
+        def routing_setting_allowed?(text, protocol:, context:, family:, parent:)
           process_family = context == :address_families && %i[process vrfs].include?(parent)
           case text
           when /\A(?:no )?(?:send-community|next-hop-self|route-reflector-client|advertise-pip|advertise l2vpn evpn)\b/
@@ -91,7 +94,7 @@ module Vxlan
         end
 
         # 只进入当前事实模型可表达的子作用域，阻止任意递归及跨协议误归属。
-        def routing_scope(values, kind, name, block, protocol, context, neighbor_keys: nil)
+        def routing_scope(block, values, kind:, name:, protocol:, context:, neighbor_keys: nil)
           supported = case kind
           when :vrfs then context == :process
           when :templates then protocol == :bgp && context == :process
@@ -108,14 +111,14 @@ module Vxlan
               canonical = name.include?("/") ? network_prefix(name) : ip_address(name)
               # 身份索引用标准地址；事实键保留首次原文，重复项仍走统一的冲突与来源失效规则。
               name = neighbor_keys[canonical] ||= name
-            rescue ArgumentError, IPAddr::Error
+            rescue InvalidValue
               return issue(block, :invalid_configuration_value)
             end
           end
 
           conflicts_before = @configuration_conflict_count
           store_unique_fact(values[kind], name, block, path: @source_path + [ kind, name ]) do
-            routing(block, protocol, kind, family: kind == :address_families ? name : nil, parent: context)
+            routing(block, protocol: protocol, context: kind, family: kind == :address_families ? name : nil, parent: context)
           end
           # 邻居及模板的子地址族冲突也使继承身份失效；保留同进程其他邻居。
           if protocol == :bgp && %i[neighbors templates].include?(kind) && @configuration_conflict_count > conflicts_before

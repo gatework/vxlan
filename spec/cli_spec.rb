@@ -60,6 +60,14 @@ RSpec.describe "VXLAN installed command" do
     expect(JSON.parse(stdout)).to include("status" => "complete", "records" => [])
   end
 
+  it "reports invalid configuration encoding as partial evidence without echoing input or a backtrace" do
+    stdout, stderr, status = command("parse", "--complete", "--json", stdin: "hostname PRIVATE\xff\n".b)
+    expect(status.exitstatus).to eq(1)
+    expect(stderr).to be_empty
+    expect(JSON.parse(stdout)).to include("status" => "partial", "records" => [], "issues" => [ { "code" => "invalid_encoding" } ])
+    expect(stdout).not_to include("PRIVATE")
+  end
+
   it "reports a missing collection dependency without a backtrace" do
     program = <<~RUBY
       require "vxlan/cli"

@@ -6,6 +6,41 @@ require "vxlan/config"
 require "vxlan/prefix_list_references"
 
 RSpec.describe Vxlan::PrefixListReferences do
+  it "keeps process and explicit default VRF peers and consumers without overwriting either scope" do
+    parsed = Vxlan::Config.new.parse(<<~CONFIG, complete: true)
+      hostname LEAF
+      ip prefix-list EXAMPLE seq 10 permit 192.0.2.0/24
+      route-map LOCAL permit 5
+        match ip address prefix-list EXAMPLE
+      router bgp 65000
+        address-family ipv4 unicast
+          network 192.0.2.0/24 route-map LOCAL
+        neighbor 192.0.2.1
+          remote-as 65001
+          address-family ipv4 unicast
+            route-map LOCAL in
+        vrf default
+          address-family ipv4 unicast
+            network 198.51.100.0/24 route-map LOCAL
+          neighbor 192.0.2.2
+            remote-as 65002
+      router ospf UNDERLAY
+        redistribute direct route-map LOCAL
+        vrf default
+          redistribute static route-map LOCAL
+    CONFIG
+    expect(parsed).to be_complete
+    configuration = parsed.records.first
+    scopes = Vxlan::RoutingScopes.each(configuration.fetch(:bgp))
+    expect(scopes.map { |vrf, scope| [ vrf, scope.fetch(:neighbors).keys ] }).to eq([ [ "default", [ "192.0.2.1" ] ], [ "default", [ "192.0.2.2" ] ] ])
+    peers = Vxlan::BgpNeighbors.new(configuration.fetch(:bgp)).map { |vrf, peer, _| [ vrf, peer ] }
+    expect(peers).to eq([ %w[default 192.0.2.1], %w[default 192.0.2.2] ])
+    bindings = described_class.new(configuration).call.fetch("EXAMPLE").first.fetch(:bindings)
+    expect(bindings).to contain_exactly(include(usage: "network", prefix: "192.0.2.0/24"), include(usage: "network", prefix: "198.51.100.0/24"),
+      include(usage: "neighbor_route_map", peer: "192.0.2.1"), include(protocol: "ospf", source_protocol: "direct"),
+      include(protocol: "ospf", source_protocol: "static"))
+  end
+
   it "connects a prefix list to every VRF exporting through its route map" do
     configuration = Vxlan::Config.new.parse(<<~CONFIG, complete: true).records.first
       hostname LEAF-01

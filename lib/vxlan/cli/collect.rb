@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
+require_relative "../dependencies"
+require "ctx_parser/immutable"
 require "ctx_cli/collection"
 require "vxlan"
 require "ctx_runner/batch"
@@ -11,6 +14,8 @@ module Vxlan
   module CLI
     # 批量入口拥有配置、清单、并行与报告，不向核心库引入宿主依赖。
     class Collect
+      include SafeInspection
+
       # 可注入清单、传输与执行器，离线集成验证不需要任何真实设备。
       def initialize(env: ENV, out: $stdout, error: $stderr, input: $stdin, connector_factory: nil, executor: nil, **options)
         @env, @out, @error, @input = env, out, error, input
@@ -34,7 +39,7 @@ module Vxlan
       def load_network
         require "net/connector"
       rescue LoadError
-        raise LoadError, "Online collection requires net-connector >= 0.21.0; add it to the host Gemfile or run gem install net-connector", cause: nil
+        raise LoadError, "Online collection requires net-connector #{Dependencies::NET_CONNECTOR.join(", ")}; add it to the host Gemfile or run gem install net-connector", cause: nil
       end
 
       # YAML 静态设备或显式 Netdisco 来源二选一；选中地址的所有冲突记录在连接前拒绝。
@@ -70,7 +75,7 @@ module Vxlan
 
       # 所有设备先完成凭据、端点与资源预检，再允许创建报告和连接。
       def prepare(devices, options)
-        credentials = credentials!(options)
+        credentials = resolve_credentials(options)
         load_network unless @connector_factory && @executor
         unless @connector_factory
           devices.each { |device| Net::Connector::Configuration.new(host: device.fetch("host"), **credentials).validate_endpoint! }
@@ -94,11 +99,12 @@ module Vxlan
       def after_collect(report, options) = report.review_collected_fabric(options.fabric_policy)
 
       # 缺失用户名时不尝试连接；密码允许省略以支持明确的 SSH key/agent。
-      def credentials!(options)
+      def resolve_credentials(options)
         require "net/connector/credentials"
         credentials = Net::Connector::Credentials.new(env: options.environment).resolve(platform: :cisco_nxos)
         raise CtxCli::Collection::Error, "Set NC_DEVICE_USERNAME or platform NC_*_USERNAME; provide a password through the environment or use an SSH key/agent" unless credentials
-        options.values.fetch("ssh").transform_keys(&:to_sym).merge(credentials)
+        # 共享参数独立冻结，事件回调仍然按设备附加。
+        CtxParser::Immutable.copy(options.values.fetch("ssh").transform_keys(&:to_sym).merge(credentials))
       end
 
       # 每个任务使用独立 Collector 和会话；公共执行器负责有界并发和线程回收。
@@ -112,12 +118,11 @@ module Vxlan
       def collect(device, options, context:, progress:)
         credentials = context.merge(on_event: progress.method(:event))
         connector = @connector_factory ? @connector_factory.call(device, credentials) : Connector.new(device, credentials)
-        snapshot = Vxlan::Collector.new.collect(connector: connector, target: device, fabric_key: options.values.fetch("fabric"),
+        Vxlan::Collector.new.collect(connector: connector, target: device, fabric_key: options.values.fetch("fabric"),
           model: device["model"], dimensions: options.values.fetch("dimensions").map(&:to_sym))
-        snapshot
       end
 
-      private :load_network, :credentials!
+      private :load_network, :resolve_credentials
     end
   end
 end

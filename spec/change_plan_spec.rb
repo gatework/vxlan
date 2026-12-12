@@ -1,8 +1,23 @@
 # frozen_string_literal: true
 
 require_relative "spec_helper"
+require "open3"
+require "rbconfig"
 
 RSpec.describe Vxlan::ChangePlan do
+  it "loads each typed change independently and preserves the public factory" do
+    %w[svi_acl svi_gateway vlan_vni].each do |name|
+      source = <<~RUBY
+        require "vxlan/change_plan/#{name}"
+        change = Vxlan::ChangePlan.build("kind" => "svi_acl", "vlan" => 8, "vni" => 10008, "acl" => "protect", "direction" => "out",
+          "entries" => [ { "sequence" => 10, "action" => "deny", "expression" => "ip any any" } ], "create_acl" => true)
+        abort unless change.is_a?(Vxlan::ChangePlan::SviAcl)
+      RUBY
+      output, status = Open3.capture2e(RbConfig.ruby, "-Ilib", "-e", source)
+      expect(status.success?).to be(true), output
+    end
+  end
+
   let(:change) { { "kind" => "svi_acl", "vlan" => 8, "vni" => 10008, "acl" => "protect", "direction" => "out", "entries" => [ { "sequence" => 10, "action" => "deny", "expression" => "ip any any" } ], "create_acl" => true, "previous_binding" => nil } }
 
   def target_config
@@ -28,6 +43,21 @@ RSpec.describe Vxlan::ChangePlan do
     config = target_config
     config["interfaces"]["Ethernet1/1"] = { "acl_bindings" => { "in" => "protect" } }
     expect(described_class.build(change).eligible?(config)).to be(false)
+  end
+
+  it "does not treat an unknown ACL definition or incomplete binding inventory as proof of absence" do
+    plan = described_class.build(change)
+    config = target_config
+    expect(plan.eligible?(config.except("acls"))).to be(false)
+    config["acls"]["protect"] = nil
+    expect(plan.eligible?(config)).to be(false)
+    config["acls"].clear
+    config["interfaces"]["Ethernet1/1"] = {}
+    expect(plan.eligible?(config)).to be(false)
+    config["interfaces"]["Ethernet1/1"]["acl_bindings"] = {}
+    expect(plan.eligible?(config)).to be(true)
+    config["interfaces"]["Vlan8"]["acl_bindings"]["out"] = nil
+    expect(plan.eligible?(config)).to be(false)
   end
 
   it "rejects a mapping at execution time when another local SVI overlaps its gateway" do

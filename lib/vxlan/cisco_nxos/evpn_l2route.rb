@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "parser"
+require_relative "syntax"
 
 module Vxlan
   module CiscoNxos
@@ -46,7 +47,7 @@ module Vxlan
             begin
               if fields && line.match?(/\A\d+\s/)
                 values = line.split(/\s+/, fields.size)
-                raise ArgumentError unless values.size == fields.size
+                raise Syntax::InvalidValue unless values.size == fields.size
                 previous = parse_route_fields(fields.zip(values).to_h, type)
                 next_hop_index = nil
                 @rows << previous
@@ -64,11 +65,11 @@ module Vxlan
                   next_hop_index[hop] = true
                 end
               else
-                raise ArgumentError
+                raise Syntax::InvalidValue
               end
-            rescue ArgumentError, IPAddr::Error
+            rescue Syntax::InvalidValue
               previous = nil
-              @issues << { code: :unparsed_row, line: number }
+              record_unparsed_row(number)
             end
           end
         end
@@ -87,8 +88,8 @@ module Vxlan
       # 归一化单条 EVPN 路由及回显的身份字段。
       def parse_route_fields(values, type)
         values[:topology_id] = parse_uint32(values[:topology_id])
-        raise ArgumentError unless values[:mac].match?(/\A(?:[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})\z/i)
-        values[:mac] = CtxParser::Values.mac_address(values[:mac])
+        raise Syntax::InvalidValue unless values[:mac].match?(/\A(?:[0-9a-f]{4}(?:\.[0-9a-f]{4}){2}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})\z/i)
+        values[:mac] = Syntax.parse_value { CtxParser::Values.mac_address(values[:mac]) }
         values[:sequence] = parse_uint32(values[:sequence]) if values[:sequence]
         values[:host_ip] = parse_ip_address(values.fetch(:host_ip)) if type == :mac_ip
         values[:next_hops] = parse_next_hops(values.fetch(:next_hops))
@@ -104,7 +105,7 @@ module Vxlan
         offset = 0
         while offset < text.bytesize
           match = NEXT_HOP.match(text, offset)
-          raise ArgumentError unless match
+          raise Syntax::InvalidValue unless match
           token = match[:hop].force_encoding(encoding)
           value = case token
           when /\ALocal\z/i then { local: true }
@@ -118,21 +119,21 @@ module Vxlan
           break if offset == text.bytesize
 
           separator = NEXT_HOP_SEPARATOR.match(text, offset)
-          raise ArgumentError unless separator && separator.end(0) < text.bytesize
+          raise Syntax::InvalidValue unless separator && separator.end(0) < text.bytesize
           offset = separator.end(0)
         end
-        raise ArgumentError if result.empty?
+        raise Syntax::InvalidValue if result.empty?
         result
       end
 
       # 解析数值测量，不将未知文本转换为零。
       def parse_uint32(value)
-        CtxParser::Values.integer(value, max: UINT32.end)
+        Syntax.parse_value { CtxParser::Values.integer(value, max: UINT32.end) }
       end
 
       # 归一化主机地址，保留 IPv4 与 IPv6 语义。
       def parse_ip_address(value)
-        CtxParser::Values.ip_address(value, allow_zone: true)
+        Syntax.parse_value { CtxParser::Values.ip_address(value, allow_zone: true) }
       end
     end
   end

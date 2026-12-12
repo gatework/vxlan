@@ -2,8 +2,46 @@
 
 require_relative "spec_helper"
 require "pp"
+require "vxlan/cli/collect"
+require "vxlan/cli/apply"
 
 RSpec.describe "Immutable facts and evidence" do
+  it "copies timestamps to UTC and rejects missing or mutable times" do
+    time = Time.utc(2026, 1, 1)
+    attributes = { target: { host: "192.0.2.1" }, fabric_key: "LAB", observations: {} }
+    value = Vxlan::Snapshot.new(**attributes, observed_at: time)
+    time.localtime("+09:00")
+    expect(value.observed_at.utc_offset).to eq(0)
+    [ nil, { mutable: [] } ].each do |invalid|
+      expect { Vxlan::Snapshot.new(**attributes, observed_at: invalid) }.to raise_error(ArgumentError)
+    end
+  end
+
+  it "never expands environment, session or configuration details in diagnostic representations", :aggregate_failures do
+    secret = "PRIVATE_VALUE"
+    env = { "NC_DEVICE_PASSWORD" => secret }
+    record = { "target" => { "host" => "192.0.2.1", "name" => secret }, "snapshot" => { "observations" => { "configuration" => { "records" => [ env ] } } } }
+    policy = { "fabrics" => { secret => { "leaves" => %w[192.0.2.1 192.0.2.2] } } }
+    rules = [ { "sequence" => 10, "action" => "deny", "expression" => "ip addrgroup #{secret} any" } ]
+    groups = { secret => [ "192.0.2.1/32" ] }
+    plan = Vxlan::ChangePlan.build("kind" => "svi_acl", "vlan" => 8, "vni" => 10008, "acl" => secret, "direction" => "out",
+      "entries" => rules, "address_groups" => groups, "create_acl" => true, "previous_binding" => nil)
+    values = [
+      Vxlan::CLI::Connector.new(record.fetch("target"), password: secret), Vxlan::CLI::Options.new([], env: env, out: $stdout),
+      Vxlan::CLI::Collect.new(env: env), Vxlan::CLI::Apply.new(env: env), Vxlan::CLI::ApplySession.new(env),
+      Vxlan::Snapshot.new(target: record.fetch("target"), fabric_key: secret, observations: {}, observed_at: Time.utc(2026, 1, 1)),
+      Vxlan::Recommendations.new(record), Vxlan::Config::Review.new(env), Vxlan::AclPolicy.resolve({ "address_groups" => groups }, rules),
+      Vxlan::BgpNeighbors.new(env), Vxlan::PrefixListReferences.new(env), Vxlan::Fabric::Review.new([ record ], policy),
+      Vxlan::Fabric::Scope.new(policy), Vxlan::Service::Catalog.new(env), plan,
+      Vxlan::SubnetIndex.new("interfaces" => { "Vlan8" => { "addresses" => [ secret ] } })
+    ]
+    values.each do |value|
+      expect(value.inspect).to include(value.class.name)
+      expect([ value.inspect, value.to_s, PP.pp(value, +"") ].join("\n")).not_to include(secret), value.class.name
+    end
+    expect(plan.to_h["acl"]).to eq(secret)
+  end
+
   it "rejects mutable observation identities and mismatched snapshot dimensions" do
     expect { Vxlan::Observation.new(name: +"interfaces", status: :complete) }.to raise_error(ArgumentError)
     observation = Vxlan::Observation.new(name: :interfaces, status: :complete)

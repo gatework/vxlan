@@ -4,6 +4,8 @@ require "rubygems/package"
 require "tmpdir"
 require "rbconfig"
 require "fileutils"
+require "digest"
+require_relative "../lib/vxlan/dependencies"
 
 # 仅验证发布文件与解析后的依赖，避免从工作区加载代码。
 artifact = File.expand_path(ARGV.fetch(0))
@@ -11,75 +13,72 @@ connector_artifact = ARGV[1] && File.expand_path(ARGV[1])
 expect_artifact = ARGV[2] && File.expand_path(ARGV[2])
 runner_artifact = ARGV[3] && File.expand_path(ARGV[3])
 cli_artifact = ARGV[4] && File.expand_path(ARGV[4])
-parser_dependencies = ARGV.drop(5).map { |path| File.expand_path(path) }
-parser_dependencies.each do |path|
-  abort "Unexpected parsing dependency" unless %w[ctx_parser ctx_driver].include?(Gem::Package.new(path).spec.name)
+candidates = { "net-connector" => connector_artifact, "expect-pty" => expect_artifact,
+  "ctx_runner" => runner_artifact, "ctx_cli" => cli_artifact }.compact
+ARGV.drop(5).each do |path|
+  name = Gem::Package.new(path).spec.name
+  abort "Unexpected parsing dependency" unless %w[ctx_parser ctx_driver].include?(name)
+  abort "Duplicate parsing dependency: #{name}" if candidates.key?(name)
+  candidates[name] = File.expand_path(path)
 end
-cli_spec = cli_artifact && Gem::Package.new(cli_artifact).spec
-abort "Unexpected CLI candidate" if cli_spec && cli_spec.name != "ctx_cli"
-runner_spec = runner_artifact && Gem::Package.new(runner_artifact).spec
-abort "Unexpected runner candidate" if runner_spec && runner_spec.name != "ctx_runner"
+candidate_specs = candidates.to_h do |name, path|
+  candidate = Gem::Package.new(path).spec
+  abort "Unexpected #{name} candidate" unless candidate.name == name
+  [ name, candidate ]
+end
+runner_spec = candidate_specs["ctx_runner"]
+connector_dependency = Gem::Dependency.new("net-connector", *Vxlan::Dependencies::NET_CONNECTOR)
 spec = Gem::Package.new(artifact).spec
 abort "Unexpected package" unless spec.name == "vxlan"
 abort "Missing CLI guide" unless spec.files.include?("bin/README.md")
 abort "Local bin configuration packaged" if spec.files.any? { |path| path.start_with?("bin/") && !%w[bin/vxlan bin/README.md].include?(path) }
 abort "Legacy implementation packaged" if spec.files.any? { |path| path.start_with?("examples/support/") }
 abort "Unexpected package contents" if spec.files.any? { |path| path.start_with?("spec/", "test/", "storage/", "tmp/") || path.end_with?(".log", ".gem") }
-# 本地开发包只使用已安装依赖的缓存，避免重新求解远端依赖或借用开发加载路径。
-local_dependencies = []
-if connector_artifact
-  pending = Gem::Package.new(connector_artifact).spec.runtime_dependencies.dup
-  seen = []
+# 显式候选必须离线求解整个依赖树；普通 CI 仍可验证已发布版本。
+local = candidates.any? || ENV["VXLAN_VERIFY_LOCAL"] == "1"
+local_dependencies = {}
+if local
+  pending = [ connector_dependency, *spec.runtime_dependencies ]
+  selected = {}
   until pending.empty?
     dependency = pending.shift
-    next if seen.include?(dependency.name)
-    seen << dependency.name
-    selected = if dependency.name == "ctx_cli" && cli_spec
-      cli_spec
-    elsif dependency.name == "expect-pty" && expect_artifact
-      Gem::Package.new(expect_artifact).spec
-    else
-      Gem::Specification.find_all_by_name(dependency.name, dependency.requirement).max_by(&:version)
+    name = dependency.name
+    if selected.key?(name)
+      abort "Conflicting local dependency: #{name}" unless dependency.matches_spec?(selected.fetch(name))
+      next
     end
-    abort "Missing local dependency: #{dependency.name}" unless selected && dependency.matches_spec?(selected)
-    cache = if dependency.name == "ctx_cli" && cli_artifact
-      cli_artifact
-    elsif dependency.name == "expect-pty" && expect_artifact
-      expect_artifact
-    else
-      selected.cache_file
+    package = candidate_specs[name]
+    unless package
+      available = Gem::Specification.find_all_by_name(name, dependency.requirement)
+      package = available.find(&:default_gem?) || available.find { |entry| entry.base_dir == Gem.dir } || available.first
     end
-    if File.file?(cache)
-      local_dependencies << cache
-    elsif !selected.default_gem?
-      abort "Missing dependency cache: #{dependency.name}"
+    abort "Missing or incompatible local dependency: #{name}" unless package && dependency.matches_spec?(package)
+    selected[name] = package
+    unless package.default_gem?
+      cache = candidates.fetch(name) { package.cache_file }
+      abort "Missing dependency cache: #{name}" unless File.file?(cache)
+      local_dependencies[package.file_name] = cache
     end
-    pending.concat(selected.runtime_dependencies)
+    pending.concat(package.runtime_dependencies)
   end
 end
 
 Dir.mktmpdir("gem-install-") do |home|
-  env = ENV.to_h.keys.grep(/\A(?:BUNDLE_|BUNDLER_|RUBY|VXLAN_|NC_|ND_)/).to_h { |key| [ key, nil ] }
+  env = ENV.to_h.keys.grep(/\A(?:BUNDLE_|BUNDLER_|RUBY|CTX_|VXLAN_|NC_|ND_)/).to_h { |key| [ key, nil ] }
   env.merge!("GEM_HOME" => home, "GEM_PATH" => home, "RUBYOPT" => nil, "RUBYLIB" => nil, "HOME" => File.join(home, "user"), "XDG_CONFIG_HOME" => File.join(home, "config"))
-  local_dependencies.each { |path| FileUtils.cp(path, home) }
+  local_dependencies.each { |name, path| FileUtils.cp(path, File.join(home, name)) }
   ruby = RbConfig.ruby
-  system(env, ruby, "-S", "gem", "install", cli_artifact, "--no-document", exception: true) if cli_artifact
-  parser_dependencies.each { |path| system(env, ruby, "-S", "gem", "install", path, "--no-document", exception: true) }
-  system(env, ruby, "-S", "gem", "install", runner_artifact, "--no-document", exception: true) if runner_artifact
-  system(env, ruby, "-S", "gem", "install", artifact, "--no-document", exception: true)
-  if cli_artifact
-    installed = File.join(home, "gems", cli_spec.full_name)
-    Dir.mktmpdir("cli-candidate-") do |source|
-      Gem::Package.new(cli_artifact).extract_files(source)
-      cli_spec.files.each do |path|
-        abort "CLI candidate byte mismatch: #{path}" unless File.binread(File.join(source, path)) == File.binread(File.join(installed, path))
-      end
-    end
+  flags = local ? [ "--local", "--no-document" ] : [ "--no-document" ]
+  [ cli_artifact, runner_artifact, artifact ].compact.each do |path|
+    system(env, ruby, "-S", "gem", "install", path, *flags, chdir: home, exception: true)
   end
   activation = runner_spec ? "gem #{runner_spec.name.inspect}, #{"= #{runner_spec.version}".inspect}" : ""
   check = <<~RUBY
     #{activation}
     require "vxlan"
+    require "vxlan/dependencies"
+    abort "Inconsistent connector requirement" unless Vxlan::Dependencies::NET_CONNECTOR == #{Vxlan::Dependencies::NET_CONNECTOR.inspect}
+    abort "Optional connector installed before offline smoke tests" if Gem::Specification.find_all_by_name("net-connector").any?
     require "rbconfig"
     abort "Unexpected Rails dependency" if defined?(Rails)
     loaded = Gem.loaded_specs.fetch("vxlan")
@@ -105,7 +104,7 @@ Dir.mktmpdir("gem-install-") do |home|
     system(command, "apply", "--help", exception: true)
     require "json"
     FileUtils.mkdir_p("saved/evidence")
-    File.write("saved/evidence/ac.json", JSON.generate(schema_version: 4, kind: "collection", target: { name: "AC", host: "192.0.2.1", platform: "cisco_nxos" }, status: "failed", snapshot: nil))
+    File.write("saved/evidence/leaf.json", JSON.generate(schema_version: 4, kind: "collection", target: { name: "LEAF", host: "192.0.2.1", platform: "cisco_nxos" }, status: "failed", snapshot: nil))
     system(command, "review", "--batch", "saved", "--output", "reviews", exception: true)
     abort "Missing installed review artifacts" unless Dir["reviews/*/devices/*.txt"].size == 1
     review_root = Dir["reviews/*"].fetch(0)
@@ -125,8 +124,8 @@ Dir.mktmpdir("gem-install-") do |home|
     expect_package = #{expect_artifact.inspect}
     system(RbConfig.ruby, "-S", "gem", "install", expect_package, "--local", "--no-document", exception: true) if expect_package
     connector_package = #{connector_artifact.inspect}
-    installation = connector_package ? [ connector_package, "--local" ] : [ "net-connector", "--version", ">= 0.21.0, < 0.23" ]
-    system(RbConfig.ruby, "-S", "gem", "install", *installation, "--no-document", exception: true)
+    installation = connector_package ? [ connector_package ] : [ "net-connector", "--version", Vxlan::Dependencies::NET_CONNECTOR.join(", ") ]
+    system(RbConfig.ruby, "-S", "gem", "install", *installation, *#{flags.inspect}, exception: true)
     system(command, "collect", "--help-all", exception: true)
     system(command, "collect", "--init", "--non-interactive", exception: true)
     config = File.join(ENV.fetch("XDG_CONFIG_HOME"), "net-connector/vxlan.yml")
@@ -146,4 +145,18 @@ Dir.mktmpdir("gem-install-") do |home|
     FileUtils.chmod_R("u+w", loaded.full_gem_path)
   RUBY
   system(env, ruby, "-e", check, chdir: home, exception: true)
+  # 同版本号也可能对应不同构建，逐一核对实际安装的包及文件字节。
+  [ artifact, *candidates.values ].each do |path|
+    package = Gem::Package.new(path)
+    installed = File.join(home, "gems", package.spec.full_name)
+    cached = File.join(home, "cache", package.spec.file_name)
+    abort "Installed package mismatch: #{package.spec.name}" unless Digest::SHA256.file(path) == Digest::SHA256.file(cached)
+    Dir.mktmpdir("candidate-") do |source|
+      package.extract_files(source)
+      package.spec.files.each do |file|
+        next if File.directory?(File.join(source, file))
+        abort "Candidate file mismatch: #{file}" unless FileUtils.compare_file(File.join(source, file), File.join(installed, file))
+      end
+    end
+  end
 end

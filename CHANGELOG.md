@@ -4,6 +4,17 @@ Changes to the public contract are recorded here. Versions follow Semantic Versi
 
 ## Unreleased
 
+## 0.10.0 (2026-12-12)
+
+- Require a single, fully reviewed configuration record for absence checks and change planning. Keep vPC and port-channel queries when deployment evidence is present. Preserve malformed responses as incomplete evidence.
+- Capture targets, Fabric keys, model names and dimensions before calling the connector. Collection factories receive frozen identity and SSH values. Copy strings before editing them. A separate `:host` setting must match the device host.
+- Return independent, deeply frozen Fabric review results. Use `result.fetch(:device_items).fetch(host, [])` for devices with no recommendations. Compare ordered ACL rules and referenced address groups, require a verified attached source for bindings and block affected changes on VNI layer conflicts.
+- Validate Fabric policy files and nested configuration data before offline review. Check evidence paths and SHA-256 digests before publishing final plans. Defer candidate scripts until Fabric review finishes.
+- Parse interface status by column and report malformed configuration values at their own source lines. Surface unexpected parser and planning errors. Invalid change inputs raise `ChangePlan::InvalidChange`, an `ArgumentError` subclass.
+- Keep schema 4 and NX-OS command entry points. Use `CLI::Report` for review publication and `fabric_text(audit, documents)` for formatted output. Internal formatting modules no longer publish reports.
+- Share the optional net-connector requirement across the CLI, development and package checks. Verify candidate gems offline and compare installed files against the input packages.
+- In the synthetic two-device Fabric review with 3,000 referenced address groups, the immutable result version allocated about 357,300 objects per run, up from 312,300 in 0.9.0 (+14.4% on Ruby 4.0.9, macOS arm64). This benchmark covers local processing only.
+
 ## 0.9.0 (2026-10-30)
 
 - Migrate NX-OS profiles and consumers to ctx_parser 0.5 Commands declarations; remove Profile COMMANDS/PARSERS aliases.

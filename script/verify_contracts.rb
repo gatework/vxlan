@@ -18,6 +18,27 @@ mutations = JSON.parse(<<~'JSON')
     "control": true
   },
   {
+    "id": "single-reviewed-record",
+    "file": "lib/vxlan/config/evidence.rb",
+    "find": "records.size == 1",
+    "replacement": "records.one?",
+    "spec": "spec/config/evidence_spec.rb"
+  },
+  {
+    "id": "configuration-argument-boundary",
+    "file": "lib/vxlan/cisco_nxos/parsers/show_running_config.rb",
+    "find": "analyze(block) { parse_setting(block, data) }\n        rescue Syntax::InvalidValue",
+    "replacement": "analyze(block) { parse_setting(block, data) }\n        rescue ArgumentError",
+    "spec": "spec/cisco_nxos/show_running_config_source_spec.rb"
+  },
+  {
+    "id": "unresolved-policy-cardinality",
+    "file": "lib/vxlan/fabric/acl_review.rb",
+    "find": "distinct_policies.size == 1 && distinct_policies.first",
+    "replacement": "distinct_policies.one? && distinct_policies.first",
+    "spec": "spec/fabric/review_spec.rb"
+  },
+  {
     "id": "prefix-statistics-upper-bound",
     "file": "lib/vxlan/cisco_nxos/parsers/show_bgp_l2vpn_evpn_summary.rb",
     "find": "if peer[:received_prefixes] && counts.sum > peer[:received_prefixes]",
@@ -55,8 +76,8 @@ mutations = JSON.parse(<<~'JSON')
   {
     "id": "eligible-readback-origin",
     "file": "lib/vxlan/change_plan.rb",
-    "find": "return false unless eligible?(before) && after.is_a?(Hash) && mapped_svi(after)",
-    "replacement": "return false unless after.is_a?(Hash) && mapped_svi(after)",
+    "find": "return false unless eligible?(before) && valid_state?(after) && mapped_svi(after)",
+    "replacement": "return false unless valid_state?(after) && mapped_svi(after)",
     "spec": "spec/change_plan_value_spec.rb"
   },
   {

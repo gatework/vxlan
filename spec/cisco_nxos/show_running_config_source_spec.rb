@@ -6,6 +6,29 @@ require "vxlan/cisco_nxos/parsers/show_running_config"
 RSpec.describe Vxlan::CiscoNxos::Parsers::ShowRunningConfig do
   subject(:parser) { described_class.new }
 
+  it "keeps independent invalid sources after a nested scalar error" do
+    result = parser.parse(<<~CONFIG, complete: true)
+      hostname LEAF
+      interface Ethernet1/1
+        mtu 999999
+      router bgp 65000
+        neighbor bad-address
+        neighbor 192.0.2.1
+          remote-as 65001
+    CONFIG
+    expect(result.status).to eq(:partial)
+    expect(result.issues).to include({ code: :invalid_configuration_value, line: 2 }, { code: :invalid_configuration_value, line: 5 })
+    expect(parser.cursor.state(2)).to eq(:invalid)
+    expect(parser.cursor.state(4)).to eq(:invalid)
+    expect(parser.cursor.state(5)).to eq(:parsed)
+    expect(result.records.first.dig(:bgp, :neighbors).keys).to eq([ "192.0.2.1" ])
+  end
+
+  it "propagates an internal argument error while recording a source capture" do
+    allow(parser).to receive(:capture).and_raise(ArgumentError, "bad capture arguments")
+    expect { parser.parse("hostname LEAF\n", complete: true) }.to raise_error(ArgumentError, "bad capture arguments")
+  end
+
   it "associates an interface projection with its exact original configuration subtree" do
     source = "hostname LEAF\r\ninterface Vlan10\r\n  description Users\r\n  vrf member BLUE\r\n  ip address 10.0.10.1/24\r\n! retained comment\r\n\r\ninterface Ethernet1/1\r\n  no shutdown\r\nend\r\n"
     result = parser.parse(source, complete: true)

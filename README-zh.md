@@ -21,7 +21,7 @@ gem "vxlan"
 
 然后执行 `bundle install`；也可直接执行 `gem install vxlan`。Ruby 加载入口为 `vxlan`，公开命名空间为 `Vxlan`；gem 包名与 Ruby 命名空间分别维护。
 
-模块运行依赖：[`ctx_parser`](https://github.com/gatework/ctx_parser), [`ctx_driver`](https://github.com/gatework/ctx_driver), [`ctx_runner`](https://github.com/gatework/ctx_runner), [`ctx_cli`](https://github.com/gatework/ctx_cli)。gemspec 不限制依赖版本；应用应提交经过验证的 `Gemfile.lock`，保持部署可复现。使用本库不需要启动 Rails 或配置兄弟模块的本地路径。
+模块运行依赖：[`ctx_parser`](https://github.com/gatework/ctx_parser), [`ctx_driver`](https://github.com/gatework/ctx_driver), [`ctx_runner`](https://github.com/gatework/ctx_runner), [`ctx_cli`](https://github.com/gatework/ctx_cli)。gemspec 要求这些依赖使用兼容的 0.5.x 版本。宿主应用应提交经过验证的 `Gemfile.lock`，保持部署可复现。使用本库不需要启动 Rails 或配置兄弟模块的本地路径。
 
 发布产物和校验值见 [GitHub Releases](https://github.com/gatework/vxlan/releases)，已发布版本以 [RubyGems](https://rubygems.org/gems/vxlan) 为准。
 
@@ -59,7 +59,7 @@ observation.records.each { |record| p record }
 ```sh
 gem install vxlan
 # 联网采集与读取 .env 所需的可选依赖：
-gem install net-connector -v '~> 0.18.0'
+gem install net-connector -v '>= 0.21.0, < 0.23'
 vxlan --help
 vxlan collect --init --non-interactive
 vxlan collect --inventory-only
@@ -76,7 +76,9 @@ vxlan parse --file running.cfg --complete
 
 `Collector#collect(connector:, target:, fabric_key:, model: nil, dimensions:)` 使用宿主提供的 connector；设备身份、凭据、持久化、库存对账和并发策略由宿主负责。CLI 提供显式范围的 Fabric 审查、可选变更建议及受支持增量的交互下发；核心库独立于 Rails 和数据库。加载库或运行离线示例不会访问设备。
 
-采集器在打开连接前复制目标身份、Fabric 身份和维度选择。`Observation` 的名称必须为 Symbol；`Snapshot` 的维度值必须是名称与键一致的 `Observation`。两种对象的字符串插值均使用只含元数据的 `inspect` 表示。
+采集器在首次调用连接器之前固定目标、Fabric、型号和所选维度，包括读取 `platform` 之前。`Observation` 的名称必须是 Symbol，且与 `Snapshot#observations` 中的键一致。`Snapshot#observed_at` 要求传入 `Time`。对象检查、字符串插值和格式化打印省略原始证据。
+
+`Fabric::Review#call` 每次返回独立、深冻结的结果。读取无建议设备时使用 `result.fetch(:device_items).fetch(host, [])`，要编辑的部分请先复制。`ChangePlan.build` 对非法输入抛出 `ArgumentError` 的子类 `ChangePlan::InvalidChange`。`ChangePlan.candidate` 对非法增量或前提不足返回 `nil`，内部实现异常继续向上传递。
 
 接口、NVE、路由、VRF 和 vPC 等单值配置发生冲突时，移除歧义字段并保留部分证据。VRF 冲突的接口、配置冲突的 BGP 邻居或模板在推导地址或继承事实前被排除；未解析的 peer-template 不生成邻居投影。不支持的路由嵌套也保持 `partial`。运行回显含分页或终端编辑控制符时，因无法信任行边界，返回无记录的 `partial`。Port-channel 成员冲突检查同时覆盖续行及不同聚合组。
 
@@ -104,7 +106,7 @@ prefix-list 或 route-map 在同种类、同名称内出现重复序号时，排
 
 共享类按实际职责命名，平台信息放在命名空间中。直接对应设备命令的解析器保留文件名和类名。
 
-`CiscoNxos::ConfigurationState` 持有单次解析期间的可变事实，通过 `finalize_facts` 归约；`Vxlan::Config` 是公开解析入口。内部方法名区分文本解析（`parse_next_hops`）、诊断记录（`unparsed_records`）和冲突排除（`exclude_ambiguous_records!`，移除重复身份的全部记录）。
+`CiscoNxos::ConfigurationState` 持有单次解析期间的可变事实，通过 `finalize_facts` 归约；`Vxlan::Config` 是公开解析入口。内部方法名区分文本解析（`parse_next_hops`）、诊断记录（`record_unparsed_row`）和冲突排除（`exclude_ambiguous_records!`，移除重复身份的全部记录）。
 
 ```sh
 bundle install
@@ -118,6 +120,8 @@ bundle exec rake build
 使用声明的最低 Ruby 版本检查兼容性。方法用途统一使用简明中文注释；复杂实现还需说明业务规则、实现思路及关键分支。保持公开返回值与错误契约。真实回显和凭据不可进入示例、fixture、日志或发布包。
 
 运行 `bundle exec ruby -Ilib benchmark/tables.rb`，比较 500、2,000、5,000 条数据下的本地解析及引用构建开销。每组核对结果，报告三次采样中的最快耗时与对象分配数。合成输入不代表设备或网络性能。
+
+运行 `bundle exec ruby -Ilib benchmark/fabric.rb`，核对最多 3,000 个被引用地址组的完整 Fabric 审查结果。候选包离线安装验证见[发布说明](docs/release.md)。
 
 ## 发布
 
@@ -140,6 +144,6 @@ MIT，见 [LICENSE](LICENSE)。
 
 ## API 迁移
 
-`RuntimeParser.new(platform:, model: nil)` 固定解析平台；`parse(name, text, complete: false, command: nil)` 与 `parse_many(names, text, complete: false, command: nil)` 返回领域 Observation。`Snapshot.new(observations: ...)`、`#observations`、`#observation(name)` 是统一 Ruby API，旧 `dimensions` 成员及 Wireless `dimension` 入口已移除。已知未请求维度返回 `not_requested`，未知名称抛出 `ArgumentError`；持久化 JSON 仍保留 `dimensions` 字段。
+`RuntimeParser.new(platform:, model: nil)` 固定解析平台；`parse(name, text, complete: false, command: nil)` 与 `parse_many(names, text, complete: false, command: nil)` 返回领域 Observation。`Snapshot.new(observations: ...)`、`#observations`、`#observation(name)` 是统一 Ruby API，旧 `dimensions` 成员及 Wireless `dimension` 入口已移除。已知未请求维度返回 `not_requested`，未知名称抛出 `ArgumentError`。schema 4 的 JSON 使用 `target`、`observations` 和独立的 `collection_status`，时间按 UTC ISO 8601 序列化。迁移时须重新生成旧报告和计划。
 
 动态清单使用 `Netdisco::Catalog`；选中地址的任何重复记录（包括另一平台）都会阻止连接。范围外冲突只输出安全诊断。平台 `NC_<PLATFORM>_ENABLE_PASSWORD` 优先于 `NC_ENABLE_PASSWORD`。

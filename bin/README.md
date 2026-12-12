@@ -17,7 +17,7 @@ bundle exec ruby examples/offline.rb
 
 `bin/` 的公开内容是 `vxlan` 与本说明；现场 `vxlan.yml`、`.env`、`vxlans/` 由用户按需创建，不进入版本库或安装包。配置和凭据模板统一位于 `lib/vxlan/cli/templates/`，使用 `--init` 生成，不维护重复模板。
 
-离线解析和帮助不加载 net-connector。采集配置与联网入口可选依赖 `net-connector ~> 0.18.0`（已包含 `.env` 加载依赖 dotenv）。本仓库 Gemfile 的 `examples` 组已声明连接器，不进入 vxlan.gemspec 的运行依赖。只安装 vxlan gem 的宿主需要自行声明相应可选依赖。
+离线解析和帮助不加载 net-connector。采集配置与联网入口可选依赖 `net-connector >= 0.21.0, < 0.23`（已包含 `.env` 加载依赖 dotenv）。本仓库 Gemfile 的 `examples` 组已声明连接器，不进入 vxlan.gemspec 的运行依赖。只安装 vxlan gem 的宿主需要自行声明相应可选依赖。
 
 ## 正式命令
 
@@ -25,7 +25,7 @@ bundle exec ruby examples/offline.rb
 
 ```sh
 gem install vxlan
-gem install net-connector -v '~> 0.18.0'
+gem install net-connector -v '>= 0.21.0, < 0.23'
 vxlan --help
 vxlan collect --init --non-interactive
 vxlan collect --inventory-only
@@ -190,6 +190,8 @@ evidence/
 `bundle exec rake` 只运行测试、lint、合成离线示例及新入口帮助，不会因增加联网脚本而自动连接设备。集成测试使用合成回执和本地 PTY，不能替代真实 NX-OS 现场验证。现场 YAML、`.env`、采集报告不进入版本库或安装包。
 
 ## 修复建议
+
+显式传入 `--fabric-policy FILE` 时，空文件、`null`、`false` 或无效角色清单会使预检失败。采集过程中只落盘证据和初步诊断。收尾时按写入路径及 SHA-256 核对证据，合并角色与业务审查结果后才按 `--scripts` 导出候选脚本。证据丢失或变更时，请先检查批次状态与原文件。
 
 `vxlan collect` 默认输出逐设备诊断，使用 `--scripts` 可选导出配置建议；`vxlan review --batch DIR` 可离线补生成既有报告的候选配置、条件回退和只读验收命令。导出不会执行变更；聚合计划使用 `apply --plan plan.json --item ID`，必须在真实终端明确确认，配置漂移或失败即停止。详见[修复建议说明](../docs/remediation.md)。
 

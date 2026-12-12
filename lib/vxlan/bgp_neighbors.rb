@@ -1,8 +1,13 @@
 # frozen_string_literal: true
 
+require_relative "safe_inspection"
+require_relative "routing_scopes"
+
 module Vxlan
   # 统一解析对等体模板，供清单投影与策略引用共用。
   class BgpNeighbors
+    include SafeInspection
+
     include Enumerable
 
     # 绑定需要解析对等体模板继承关系的 BGP 配置。
@@ -15,7 +20,7 @@ module Vxlan
       return enum_for(:each) unless block_given?
 
       peer_templates = @bgp.fetch(:templates, {})
-      { "default" => @bgp }.merge(@bgp.fetch(:vrfs, {})).each do |vrf, vrf_configuration|
+      RoutingScopes.each(@bgp) do |vrf, vrf_configuration|
         vrf_configuration.fetch(:neighbors, {}).each do |peer, neighbor_configuration|
           inherited_name = neighbor_configuration[:inherit_peer]
           # 未解析或已冲突的模板不能生成看似有效的邻居投影。

@@ -9,6 +9,11 @@ require "timeout"
 RSpec.describe Vxlan::CLI::Collect do
   # 合成回执保留独立命令和严格首尾边界，不涉及设备或私有凭据。
   class FixtureSession
+    Receipt = Data.define(:output, :steps, :body) do
+      def success? = true
+      def value! = body
+    end
+
     attr_reader :commands
 
     def initialize
@@ -21,10 +26,7 @@ RSpec.describe Vxlan::CLI::Collect do
       @commands.concat(commands)
       command = commands.fetch(0)
       body = command == "show running-config" ? "hostname LEAF\nend\n" : ""
-      Struct.new(:output, :steps, :body) do
-        def success? = true
-        def value! = body
-      end.new("#{command}\n#{body}LEAF#", [ { command: command } ], body)
+      Receipt.new("#{command}\n#{body}LEAF#", [ { command: command } ], body)
     end
   end
 
@@ -105,6 +107,36 @@ RSpec.describe Vxlan::CLI::Collect do
 
   def run_example(instance, *args)
     instance.run([ "--config", @config, "--env-file", @envfile, *args ])
+  end
+
+  it "keeps the batch, snapshot and subsequent credentials stable across a connector factory callback" do
+    config
+    @env["NC_DEVICE_PASSWORD"] = +"fixture-password"
+    passwords = []
+    factory = lambda do |device, settings|
+      passwords << settings[:password].dup
+      device.fetch("host").replace("192.0.2.99") unless device.fetch("host").frozen?
+      device.fetch("name").replace("changed") unless device.fetch("name").frozen?
+      settings[:password].replace("changed") unless settings[:password].frozen?
+      connector = double("connector", platform: :cisco_nxos)
+      allow(connector).to receive(:open).and_yield(FixtureSession.new)
+      connector
+    end
+    expect(run_example(runner(factory: factory), "--json")).to eq(0)
+    documents = Dir["#{@directory}/reports/*/evidence/*.json"].map { |path| JSON.parse(File.read(path)) }
+    documents.each { |doc| expect(doc.dig("snapshot", "target")).to eq(doc.fetch("target").compact) }
+    expect(documents.map { |doc| doc.dig("target", "host") }).to contain_exactly("192.0.2.10", "192.0.2.11")
+    expect(passwords).to eq(%w[fixture-password fixture-password])
+    expect(@env["NC_DEVICE_PASSWORD"]).to eq("fixture-password")
+    expect(@env["NC_DEVICE_PASSWORD"]).not_to be_frozen
+  end
+
+  it "distinguishes an omitted Fabric policy from a null or false path before opening sessions" do
+    [ nil, false ].each do |value|
+      config(fabric_policy: value)
+      expect(run_example(runner, "--plan")).to eq(2)
+      expect(Dir).not_to exist(File.join(@directory, "reports"))
+    end
   end
 
   it "rejects insufficient device resources before connecting or creating a report" do

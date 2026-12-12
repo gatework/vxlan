@@ -1,9 +1,13 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
+
 module Vxlan
   class Config
     # 配置关联审查独立于语法解析及运行健康检查。
     class Review
+      include SafeInspection
+
       # 绑定归一化配置，用于交叉引用一致性检查。
       def initialize(configuration)
         @configuration = configuration
@@ -20,7 +24,7 @@ module Vxlan
         evpn_vnis = @configuration.fetch(:evpn)
         findings = []
         vlan_mappings_by_vni.each do |vni, entries|
-          next unless vni && !nve_members_by_vni.key?(vni)
+          next if vni.nil? || nve_members_by_vni.key?(vni)
 
           findings << { code: :vlan_vni_without_nve, vni: vni, vlan_ids: entries.map(&:first).sort }
         end
@@ -46,8 +50,11 @@ module Vxlan
         @configuration.fetch(:vrfs).each do |name, settings|
           next unless settings[:vni]
           member = nve_members_by_vni[settings[:vni]]
-          code = member ? (!member[:associate_vrf] ? :vni_layer_conflict : nil) : :l3_vni_without_nve
-          findings << { code: code, vni: settings[:vni], vrf: name } if code
+          if member.nil?
+            findings << { code: :l3_vni_without_nve, vni: settings[:vni], vrf: name }
+          elsif !member[:associate_vrf]
+            findings << { code: :vni_layer_conflict, vni: settings[:vni], vrf: name }
+          end
         end
         findings.sort_by { |finding| [ finding[:vni], finding[:code].to_s ] }
       end

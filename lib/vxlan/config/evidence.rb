@@ -8,11 +8,22 @@ module Vxlan
       def self.complete_record(document)
         observation = document&.dig("snapshot", "observations", "configuration")
         return unless observation && observation["status"] == "complete"
-        records = observation["records"]
-        return unless records.is_a?(Array) && records.one?
-        record = records.first
-        record if record.is_a?(Hash) && record["review_status"] == "complete"
+        record = single_record(observation["records"])
+        record if record && record["review_status"] == "complete"
       end
+
+      # 采集与回读直接消费解析器的 Symbol 键记录，不能与已序列化的字符串状态混用。
+      def self.complete_observation_record(observation)
+        return unless observation&.complete?
+        record = single_record(observation.records)
+        record if record && record[:review_status] == :complete
+      end
+
+      def self.single_record(records)
+        return unless records.is_a?(Array) && records.size == 1
+        records.first if records.first.is_a?(Hash)
+      end
+      private_class_method :single_record
     end
   end
 end

@@ -4,23 +4,19 @@ require "ctx_cli/apply"
 require "ctx_runner/document"
 require "ctx_runner/evidence"
 require "ctx_runner/execution"
-require "ctx_runner/configuration_session"
+require_relative "apply_session"
+require_relative "../safe_inspection"
+require_relative "../dependencies"
 require "vxlan"
 require_relative "report"
 require_relative "../change_plan"
 
 module Vxlan
   module CLI
-    # 领域仅声明准备命令及配置语法，共享会话维护回执和读取边界。
-    class ApplySession < CtxRunner::ConfigurationSession
-      def initialize(native)
-        super(session: CtxDriver::Session.new(native), preparation_commands: [ "terminal length 0", "terminal width 511" ],
-          configuration_command: "show running-config", parser: Vxlan::Config.new)
-      end
-    end
-
     # 领域适配器只维护计划类型、凭据来源与独占设备会话。
     class Apply
+      include SafeInspection
+
       def initialize(env: ENV, out: $stdout, error: $stderr, input: $stdin, connector_factory: nil, discovery: {})
         @env, @factory, @discovery = env, connector_factory, discovery
         @entry = CtxCli::Apply.new(adapter: self, execution: CtxRunner::Execution, name: "vxlan", out: out, error: error, input: input)
@@ -42,6 +38,7 @@ module Vxlan
       end
 
       def credentials(options)
+        gem "net-connector", *Dependencies::NET_CONNECTOR
         require "net/connector/config"
         require "net/connector/credentials"
         env = Net::Connector::Config.new(name: "vxlan", env: @env, env_file: options[:env_file], **@discovery).load_environment.environment
@@ -59,10 +56,6 @@ module Vxlan
           native.with_operation(:vxlan_apply) { operation.call(ApplySession.new(native)) }
         end
       end
-
-      def inspect = "#<#{self.class.name}>"
-      alias to_s inspect
-      def pretty_print(printer) = printer.text(inspect)
     end
   end
 end

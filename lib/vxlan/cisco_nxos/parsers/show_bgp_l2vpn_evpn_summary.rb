@@ -68,7 +68,7 @@ module Vxlan
               prefix_columns = nil
             elsif (match = SCOPE.match(line))
               scope = { vrf: match[1], afi_safi: match[2] == "L2VPN EVPN" ? "l2vpn_evpn" : match[2] }
-              unparsed_records(number) unless scope[:afi_safi] == "l2vpn_evpn"
+              record_unparsed_row(number) unless scope[:afi_safi] == "l2vpn_evpn"
               prefix_columns = nil
             elsif (match = ROUTER.match(line))
               scope.merge!(router_id: match[1], local_as: match[2])
@@ -81,7 +81,7 @@ module Vxlan
               prefix_total = !match[1].nil?
               prefix_columns = match[2].split(" ").map { |column| column.downcase.delete("-").to_sym }
               if prefix_columns.uniq != prefix_columns || (prefix_columns - PREFIX_TYPES).any?
-                unparsed_records(number)
+                record_unparsed_row(number)
                 prefix_columns = nil
               end
             elsif prefix_columns
@@ -96,19 +96,19 @@ module Vxlan
                 end
                 prefix_seen[peer.object_id] = true
               else
-                unparsed_records(number)
+                record_unparsed_row(number)
               end
             elsif (match = ROW.match(line))
               row = neighbor_record(match, scope)
               unless row
-                unparsed_records(number)
+                record_unparsed_row(number)
                 next
               end
               @rows << row
               # 统计表按完整作用域查找；重复邻居仍由最终身份检查整体隔离。
               peers[row.values_at(:vrf, :afi_safi, :peer_address)] ||= row
             else
-              unparsed_records(number)
+              record_unparsed_row(number)
             end
           end
           validate_peer_counts(declarations, scope)

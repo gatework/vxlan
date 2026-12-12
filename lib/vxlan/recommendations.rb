@@ -1,12 +1,15 @@
 # frozen_string_literal: true
 
 require "ctx_runner/evidence"
+require_relative "safe_inspection"
 require_relative "cisco_nxos/profile"
 require_relative "config/evidence"
 
 module Vxlan
   # 对持久化事实生成可审阅建议；不持有连接器，不下发配置，不推断跨设备 Fabric 归属。
   class Recommendations
+    include SafeInspection
+
     REFERENCE = "https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/103x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-103x/m_configuring_vxlan_bgp_evpn.html"
     TITLES = {
       "vlan_vni_without_nve" => "VLAN maps to a VNI but the NVE member is missing",
@@ -27,7 +30,7 @@ module Vxlan
       if conflict
         items = items.map do |item|
           next item unless item[:status] == "candidate"
-          item.reject { |key, _| key == :change }.merge(status: "blocked", commands: [], rollback: [], blockers: item.fetch(:blockers, []) + conflict[:blockers])
+          item.except(:change).merge(status: "blocked", commands: [], rollback: [], blockers: item.fetch(:blockers, []) + conflict[:blockers])
         end
       end
       local.merge(items: items, counts: items.map { |item| item[:status] }.tally)
@@ -167,14 +170,15 @@ module Vxlan
 
     # 空或部分证据只生成重新采集任务，不按缺失配置处理。
     def evidence_tasks
-      selected = @dimensions.reject { |name, _| name == "collection" }
+      selected = @dimensions.except("collection")
       selected = { "configuration" => { "status" => "not_requested" } } if selected.empty?
       selected.filter_map do |name, observation|
         next if observation["status"] == "complete" && (name != "configuration" || Config::Evidence.complete_record(@document))
         evidence = { status: observation["status"], issues: observation.fetch("issues", []).map { |issue| issue["code"] } }
         if name == "configuration"
           records = observation.fetch("records", [])
-          evidence.merge!(configuration_records: records.size, review_status: records.map { |record| record["review_status"] })
+          statuses = records.map { |record| record["review_status"] if record.is_a?(Hash) }
+          evidence.merge!(configuration_records: records.size, review_status: statuses)
         end
         item("evidence_incomplete", name, "Evidence incomplete; collect missing evidence first", evidence: evidence,
           verify: Array(CiscoNxos::Profile::DECLARATIONS.by_dimension[name.to_sym]), category: "evidence").merge(status: "investigate", expected: "A complete response or explicit zero-record evidence is required; an empty response does not establish absence of configuration.")

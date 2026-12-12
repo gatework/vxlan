@@ -26,14 +26,14 @@ module Vxlan
               if section == :members
                 member = /\A(\S+)\s+(.+?)\s+([\d, .-]+)\z/.match(match[4])
                 unless member
-                  unparsed_records(number)
+                  record_unparsed_row(number)
                   next
                 end
                 row.merge!(consistency: member[1], reason: member[2], active_vlans_summary: member[3])
               elsif match[4].match?(/\A[\d, .-]+\z/)
                 row[:active_vlans_summary] = rest.join("")
               else
-                unparsed_records(number)
+                record_unparsed_row(number)
                 next
               end
               values[section] << row
@@ -51,18 +51,18 @@ module Vxlan
               if key
                 @header = true
                 if values.key?(key) || value.empty? || (key == :domain_id && !(value.match?(/\A\d+\z/) && (1..1000).cover?(value.to_i)))
-                  unparsed_records(number)
+                  record_unparsed_row(number)
                 else
                   values[key] = key == :domain_id ? value.to_i : value
                 end
               elsif label.match?(/\A(?:Per-vlan consistency status|Type-2 consistency status|Number of vPCs configured|Peer Gateway|Dual-active excluded VLANs|Graceful Consistency Check|Auto-recovery status|Delay-restore(?: SVI| Orphan-port)? status|Operational Layer3 Peer-router|Virtual-peerlink mode)\z/) && !value.empty?
-                unparsed_records(number) if values[:attributes].key?(label)
+                record_unparsed_row(number) if values[:attributes].key?(label)
                 values[:attributes][label] = value
               else
-                unparsed_records(number)
+                record_unparsed_row(number)
               end
             elsif !line.match?(/\A(?:vPC Peer-link status|vPC status|Legend:|\(\*\) - local vPC is down, forwarding via vPC peer-link|Please check "show vpc consistency-parameters vpc <vpc-num>" for the|consistency reason of down vpc and for type-2 consistency reasons for|any vpc\.)\z/i)
-              unparsed_records(number)
+              record_unparsed_row(number)
             end
           end
           return unless @header

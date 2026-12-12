@@ -1,97 +1,23 @@
 # frozen_string_literal: true
 
-require "ctx_runner/evidence"
-require "digest"
-require "ctx_runner/fingerprint"
-require_relative "../../recommendations"
-require_relative "../../change_plan"
+require "json"
 
 module Vxlan
   module CLI
     class Review
-      # 与 topology 同序编排：先合并诊断，再发布设备报告、脚本、聚合计划和摘要。
+      # 只负责设备与批次报告的呈现。输入来自本次审查，不读写发布器状态。
       module Report
-        # 所有比较先完成；每台设备只发布一次最终建议，不再写后回填 Fabric 差异。
-        def build_review(sources, policy: nil, standalone: true)
-          documents = sources.map { |entry| entry[2] }
-          @fabric_audit = policy && Vxlan::Fabric::Review.new(documents, policy).call
-          @fabric_text = @fabric_audit && fabric_text(@fabric_audit, documents)
-          entries = sources.map do |path, body, document, initial|
-            advice = initial || Recommendations.new(document).call
-            additions = @fabric_audit && @fabric_audit[:device_items][document["target"]["host"]]
-            advice = Recommendations.combine(advice, additions)
-            device = document.fetch("target")
-            basename = CLI::Report.target_basename(device)
-            write_review(document, basename: basename, source: path, source_sha256: Digest::SHA256.hexdigest(body), advice: advice)
-          end
-          finish_review(entries, source_batch: File.dirname(File.dirname(sources.first[0])), standalone: standalone)
-        end
+        module_function
 
-        # 配置和回退集中于每设备一份 cfg；有限类型动作汇总到批次计划，不接受 cfg 直接执行。
-        def write_review(document, basename:, source:, source_sha256:, advice: nil)
-          raise ArgumentError, "Invalid report name" unless basename.match?(/\A[A-Za-z0-9_.-]+\z/)
-          advice = report_advice(advice || Recommendations.new(document).call).merge(source: source, source_sha256: source_sha256)
-          advice[:items] = advice[:items].map(&:dup)
-          entry = { target: advice[:target], counts: advice[:counts], basename: basename, report: "devices/#{basename}.txt", source: source,
-            source_sha256: source_sha256, script: nil, script_sha256: nil, plans: [], changes: {}, advice: advice }
-          config = Config::Evidence.complete_record(document)
-          config_sha256 = nil
-          advice[:items].each do |item|
-            next unless @scripts && config && item[:status] == "candidate" && item[:change]
-            plan = ChangePlan.candidate(item[:change], config: config)
-            next unless plan
-            change = plan.to_h
-            id = [ basename, change["kind"], "vlan#{change['vlan']}", change["direction"], CtxRunner::Fingerprint.call(change)[0, 12] ].compact.join("--")
-            config_sha256 ||= CtxRunner::Fingerprint.call(config)
-            entry[:changes][id] = { schema_version: CtxRunner::Evidence::VERSION, kind: "change", platform: "cisco_nxos", target: document.fetch("target"), expected_config_sha256: config_sha256,
-              source: source, source_sha256: source_sha256, change: change, commands: plan.commands, rollback: plan.rollback,
-              scope: item[:scope], title: item[:title], prerequisites: item[:prerequisites], impact: item[:impact], verify: item[:verify] }
-            item[:plan_id] = id
-            entry[:plans] << id
-          end
-          candidates = advice[:items].select { |item| item[:status] == "candidate" && item[:commands].any? }
-          if @scripts && candidates.any?
-            script = script_text(candidates)
-            entry[:script] = "scripts/#{basename}.cfg"
-            entry[:script_sha256] = Digest::SHA256.hexdigest(script)
-            prepare_directory(File.join(directory, "scripts"))
-            publish(entry[:script], script)
-          end
-          prepare_directory(File.join(directory, "devices"))
-          publish(entry[:report], device_text(entry, document))
-          entry
+        # 采集和离线审查共用稳定名称，保留 IPv6 地址并避免设备名成为路径。
+        def target_basename(device)
+          name = device.fetch("name").gsub(/[^A-Za-z0-9_.-]/, "_").sub(/\A\./, "_")[0, 100]
+          "#{name}-#{device.fetch('host').gsub(/[^A-Za-z0-9_.-]/, '_')}"
         end
-
-        # JSON 状态最后提交；中途失败保留未完成检查点和已经发布的事实。
-        def finish_review(entries, source_batch:, standalone: true)
-          counts = entries.each_with_object(Hash.new(0)) { |entry, total| entry[:counts].each { |key, count| total[key] += count } }
-          public_entries = entries.map { |entry| entry.reject { |key, _| %i[advice changes].include?(key) } }
-          summary = { schema_version: CtxRunner::Evidence::VERSION, kind: "review", layout_version: 3, mode: "review", status: "incomplete", review_only: true, devices: entries.size, counts: counts, source_batch: source_batch,
-            reports: public_entries, plan: "plan.json", plan_sha256: nil, fabric_findings: @fabric_audit ? @fabric_audit[:findings].size : 0 }
-          checkpoint("summary.json", summary) if standalone
-          plan = { schema_version: CtxRunner::Evidence::VERSION, kind: "change_plan", platform: "cisco_nxos", mode: "review", devices: public_entries, audits: entries.map { |entry| entry[:advice] },
-            changes: entries.each_with_object({}) { |entry, all| all.merge!(entry[:changes]) }, fabric: @fabric_audit && @fabric_audit.reject { |key, _| key == :device_items } }
-          body = JSON.pretty_generate(plan, max_nesting: 128) + "\n"
-          summary[:plan_sha256] = Digest::SHA256.hexdigest(body)
-          publish("plan.json", body)
-          publish("plan.json.sha256", summary[:plan_sha256] + "\n")
-          events = public_entries.map { |entry| JSON.generate(event: "device_reviewed", reviewed_at: Time.now.utc.iso8601(6), host: entry[:target]["host"], source_sha256: entry[:source_sha256], counts: entry[:counts], report: entry[:report], script: entry[:script], executed: false) }
-          publish("events.jsonl", events.join("\n") + (events.empty? ? "" : "\n"))
-          text = summary_text(summary)
-          if standalone
-            publish("summary.txt", text)
-            finalize("summary.json", summary.merge(status: "complete"), checkpoint: summary)
-          end
-          @review_summary, @review_text = summary.merge(status: "complete"), text
-          @review_summary
-        end
-
-        private
 
         # 默认只输出诊断和核查步骤；命令和动作只在 --scripts 时保留。
-        def report_advice(advice)
-          return advice if @scripts
-          advice.merge(items: advice[:items].map { |item| item.reject { |key, _| %i[change template].include?(key) }.merge(commands: [], rollback: []) })
+        def diagnostics(advice)
+          advice.merge(items: advice[:items].map { |item| item.except(:change, :template).merge(commands: [], rollback: []) })
         end
 
         # 每项包含作用域、条件、命令及注释化回退，不将多项当成原子变更。
@@ -137,7 +63,7 @@ module Vxlan
         end
 
         # 总览先给计数和入口，再给跨设备差异，详细命令只在设备报告/脚本中展示。
-        def summary_text(summary)
+        def summary_text(summary, fabric_text:)
           entries, counts = summary.values_at(:reports, :counts)
           active = entries.count { |entry| entry[:counts].values.sum.positive? }
           lines = [ "VXLAN diagnostics and configuration recommendations; mode: review; no device changes executed.", "Report completion status is authoritative in summary.json.", "Devices: #{entries.size} devices; with recommendations #{active} devices; no rules matched #{entries.size - active} devices (does not establish health).",
@@ -150,7 +76,7 @@ module Vxlan
             lines.concat([ "#{entry[:target]['host']} #{entry[:target]['name']} unresolved=#{entry[:counts].fetch('blocked', 0)} candidates=#{entry[:counts].fetch('candidate', 0)} investigations=#{entry[:counts].fetch('investigate', 0)}",
               "  Device report: #{entry[:report]}", "  Command file: #{entry[:script] || 'not generated'}; executable plans: #{entry[:plans].size} items" ])
           end
-          lines.concat([ "", @fabric_text ]) if @fabric_text
+          lines.concat([ "", fabric_text ]) if fabric_text
           lines.join("\n") + "\n"
         end
       end

@@ -85,6 +85,15 @@ RSpec.describe "Vxlan interactive apply" do
     end
   end
 
+  it "ignores whitespace-only platform overrides and preserves password bytes" do
+    env = { "NC_DEVICE_USERNAME" => "test", "NC_CISCO_NXOS_USERNAME" => "  ", "NC_CISCO_NXOS_PASSWORD" => " ",
+      "NC_DEVICE_PASSWORD" => " fixture ", "NC_ENABLE_PASSWORD" => "\t" }
+    result = exercise(env: env)
+    expect(result[:status]).to eq(0), result[:error]
+    expect(result[:credentials]).to contain_exactly(include(username: "test", password: " fixture ", enable_password: nil))
+    expect(result[:error] + JSON.generate(result[:journals])).not_to include(" fixture ")
+  end
+
   it "uses common credentials for empty platform overrides and keeps the platform enable password" do
     result = exercise(env: { "NC_DEVICE_USERNAME" => "shared-user", "NC_DEVICE_PASSWORD" => "shared-secret",
       "NC_CISCO_NXOS_USERNAME" => "", "NC_CISCO_NXOS_PASSWORD" => "", "NC_ENABLE_PASSWORD" => "common-enable",

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "ctx_parser/values"
+require_relative "../routing_scopes"
 
 module Vxlan
   module CiscoNxos
@@ -17,7 +18,7 @@ module Vxlan
 
       # 解析结束后关联跨块引用，避免声明顺序影响结果。
       def finalize_facts
-        peer_template_issues
+        check_peer_templates
         resolve_unnumbered_addresses
         issues << { code: :conflicting_feature_state } if (data[:features] & data[:disabled_features]).any?
         issues << { code: :hostname_missing } unless data[:hostname]
@@ -40,8 +41,8 @@ module Vxlan
           next unless values[:unnumbered_interface]
 
           sources = by_name.fetch(values[:unnumbered_interface].downcase, [])
-          source = sources.one? ? sources.first.last : nil
-          if source && source[:addresses].one? && values[:addresses].empty? &&
+          source = sources.size == 1 ? sources.first.last : nil
+          if source && source[:addresses].size == 1 && values[:addresses].empty? &&
               !source[:unnumbered_interface] && source.fetch(:vrf, "default") == values.fetch(:vrf, "default")
             data[:unnumbered_addresses][name] = [ "#{source[:addresses].first.split('/').first}/32" ]
           else
@@ -51,11 +52,11 @@ module Vxlan
       end
 
       # 报告未解析的继承模板，不虚构模板配置。
-      def peer_template_issues
+      def check_peer_templates
         bgp = data[:bgp]
         templates = bgp.fetch(:templates, {})
         issues << { code: :unsupported_peer_inheritance } if templates.values.any? { |settings| settings[:inherit_peer] }
-        [ bgp, *bgp.fetch(:vrfs, {}).values ].each do |scope|
+        RoutingScopes.each(bgp) do |_vrf, scope|
           scope.fetch(:neighbors, {}).each_value do |neighbor|
             next unless neighbor[:inherit_peer] && !templates.key?(neighbor[:inherit_peer])
 
@@ -69,7 +70,7 @@ module Vxlan
         data[:interfaces].filter_map do |name, values|
           match = /\AVlan(\d+)\z/.match(name)
           next unless match && data[:vlan_vnis][match[1].to_i] && values[:addresses].any?
-          unless values[:addresses].one? && values[:vrf]
+          unless values[:addresses].size == 1 && values[:vrf]
             issues << { code: :unsupported_svi, interface: name }
             next
           end

@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "ipaddr"
+require_relative "../syntax"
+
 module Vxlan
   module CiscoNxos
     module Syntax
@@ -46,7 +49,7 @@ module Vxlan
               member = { associate_vrf: associated }
               member[:multicast_group] = multicast_address(group) if group
               analyze_children(child) { |setting| nve_member(setting, member) }
-              raise ArgumentError if member[:replication] == "bgp" && member[:multicast_group]
+              raise InvalidValue if member[:replication] == "bgp" && member[:multicast_group]
 
               store_unique_fact(values[:members], id, child, path: @source_path + [ :members, id ]) { member }
             when /\Adescription (.+)\z/ then assign(values, :description, $1, child)
@@ -69,7 +72,7 @@ module Vxlan
           when "ingress-replication protocol bgp" then member[:replication] = "bgp"
           when /\Amcast-group (\S+)\z/
             group = multicast_address($1)
-            raise ArgumentError if member[:multicast_group] && member[:multicast_group] != group
+            raise InvalidValue if member[:multicast_group] && member[:multicast_group] != group
 
             member[:multicast_group] = group
           when "suppress-arp" then assign(member, :suppress_arp, true, setting)
@@ -81,7 +84,7 @@ module Vxlan
         # 校验 VXLAN 复制使用的组播地址。
         def multicast_address(value)
           group = ip_address(value)
-          raise ArgumentError unless IPAddr.new("224.0.0.0/4").include?(group)
+          raise InvalidValue unless IPAddr.new("224.0.0.0/4").include?(group)
 
           group
         end

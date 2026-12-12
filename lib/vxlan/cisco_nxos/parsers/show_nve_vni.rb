@@ -25,12 +25,12 @@ module Vxlan
               row[:vni] = row[:vni].to_i
               unless (1..16_777_215).cover?(row[:vni]) && multicast_group?(row[:multicast_group]) &&
                   (!row[:flags] || %w[SA S-ND SU Xconn MS-IR HYB].include?(row[:flags]))
-                unparsed_records(number)
+                record_unparsed_row(number)
                 next
               end
               @rows << row.merge(state: row[:state].downcase, type: row[:type].downcase)
             elsif !line.gsub(/\s+/, " ").match?(/\A(?:Codes: CP - Control Plane DP - Data Plane|UC - Unconfigured SA - Suppress ARP|S-ND - Suppress ND|SU - Suppress Unknown Unicast|Xconn - Crossconnect|MS-IR - Multisite Ingress Replication|HYB - Hybrid IRB mode)\z/)
-              unparsed_records(number)
+              record_unparsed_row(number)
             end
           end
         end

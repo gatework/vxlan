@@ -1,8 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
 require "ctx_cli/command"
 require "ctx_cli/review"
-require "yaml"
+require_relative "fabric_policy"
+require_relative "../acl_policy"
 require "ipaddr"
 require "ctx_runner/evidence"
 require_relative "report"
@@ -11,6 +13,8 @@ module Vxlan
   module CLI
     # 只读打开已有批次，生成独立建议批次；不加载凭据或建立设备连接。
     class Review
+      include SafeInspection
+
       # 注入输出流，离线批次可通过 CLI 或宿主调用。
       def initialize(out: $stdout, error: $stderr)
         @out, @error = out, error
@@ -31,15 +35,15 @@ module Vxlan
       # 领域结构、建议和身份冲突必须在创建输出目录前全部校验。
       def prepare(documents, options)
         documents.each do |entry|
-          validate(entry[2])
-          entry << Recommendations.new(entry[2]).call
+          document = entry.fetch(2)
+          validate(document)
+          entry << Recommendations.new(document).call
         end
-        hosts = documents.map { |entry| entry[2]["target"]["host"] }
-        names = documents.map { |entry| CLI::Report.target_basename(entry[2].fetch("target")) }
+        devices = documents.map { |_path, _body, document| document.fetch("target") }
+        hosts = devices.map { |device| device.fetch("host") }
+        names = devices.map { |device| CLI::Report.target_basename(device) }
         raise ArgumentError, "Duplicate device identity or output name" unless hosts.uniq == hosts && names.uniq == names
-        policy = options[:fabric_policy] && YAML.safe_load(CtxCli::Input.read(path: options[:fabric_policy]), aliases: false)
-        Vxlan::Fabric::Scope.new(policy) if policy
-        policy
+        FabricPolicy.read(options.fetch(:fabric_policy)) if options.key?(:fabric_policy)
       end
 
       # 公共入口完成预检后才调用发布；领域报告格式保持独立。
@@ -60,34 +64,56 @@ module Vxlan
       def validate_record(record, dimension)
         return unless dimension == "configuration"
         CtxRunner::Evidence.array(record.fetch("review_findings", []))
-        nve = record.fetch("nve", {})
-        raise ArgumentError, "Invalid NVE/VLAN structure" unless nve.is_a?(Hash) && record.fetch("vlan_vnis", {}).is_a?(Hash)
-        CtxRunner::Evidence.map(nve.fetch("members", {}))
-        CtxRunner::Evidence.map(record.fetch("vrfs", {}))
-        CtxRunner::Evidence.map(record.fetch("evpn", {})).each_value { |entry| CtxRunner::Evidence.array(entry.fetch("route_targets", [])) }
-        CtxRunner::Evidence.map(record.fetch("interfaces", {})).each_value do |interface|
-          addresses, bindings = interface.fetch("addresses", []), interface.fetch("acl_bindings", {})
-          unless addresses.is_a?(Array) && addresses.all? { |address| address.is_a?(String) && address.include?("/") } && bindings.is_a?(Hash) && bindings.all? { |direction, name| %w[in out].include?(direction) && name.is_a?(String) }
-            raise ArgumentError, "Invalid interface structure"
-          end
-          addresses.each { |address| IPAddr.new(address) }
+        validate_services(record)
+        CtxRunner::Evidence.map(record.fetch("interfaces", {})).each_value { |interface| validate_interface(interface) }
+        validate_access_control(record)
+      end
+
+      # JSON 中的表键来自十进制整数，值仍是整数。不能把前导零当作八进制或截去非法后缀。
+      def validate_services(record)
+        mappings = record.fetch("vlan_vnis", {})
+        unless mappings.is_a?(Hash) && mappings.all? { |vlan, vni| id_key?(vlan, 1..4094) && optional_vni?(vni) }
+          raise ArgumentError, "Invalid VLAN/VNI mapping"
         end
+        nve = record.fetch("nve", {})
+        raise ArgumentError, "Invalid NVE/BGP structure" unless nve.is_a?(Hash) && record.fetch("bgp", {}).is_a?(Hash)
+        members = CtxRunner::Evidence.map(nve.fetch("members", {}))
+        evpn = CtxRunner::Evidence.map(record.fetch("evpn", {}))
+        [ members, evpn ].each do |table|
+          raise ArgumentError, "Invalid VNI key" unless table.each_key.all? { |key| id_key?(key, 1..16_777_215) }
+        end
+        evpn.each_value { |entry| CtxRunner::Evidence.array(entry.fetch("route_targets", [])) }
+        CtxRunner::Evidence.map(record.fetch("vrfs", {})).each_value do |vrf|
+          raise ArgumentError, "Invalid VRF VNI" unless optional_vni?(vrf["vni"])
+          CtxRunner::Evidence.array(vrf.fetch("route_targets", []))
+        end
+      end
+
+      def id_key?(key, range)
+        key.is_a?(String) && key.match?(/\A[1-9]\d{0,7}\z/) && range.cover?(key.to_i)
+      end
+
+      def optional_vni?(value)
+        value.nil? || (value.is_a?(Integer) && value.between?(1, 16_777_215))
+      end
+
+      def validate_interface(interface)
+        addresses = interface.fetch("addresses", [])
+        bindings = interface.fetch("acl_bindings", {})
+        unless addresses.is_a?(Array) && addresses.all? { |address| address.is_a?(String) && address.include?("/") }
+          raise ArgumentError, "Invalid interface addresses"
+        end
+        addresses.each { |address| IPAddr.new(address) }
+        raise ArgumentError, "Invalid ACL binding" unless AclPolicy.valid_bindings?(bindings)
+      end
+
+      def validate_access_control(record)
         acls = record.fetch("acls", {})
         raise ArgumentError, "Invalid ACL structure" unless acls.is_a?(Hash)
-        acls.each_value do |entries|
-          CtxRunner::Evidence.array(entries).each do |entry|
-            unless entry["sequence"].is_a?(Integer) && %w[permit deny remark].include?(entry["action"]) && entry["expression"].is_a?(String)
-              raise ArgumentError, "Invalid ACL rule structure"
-            end
-          end
-        end
+        acls.each_value { |entries| raise ArgumentError, "Invalid ACL rule structure" unless AclPolicy.rules(entries) }
         groups = record.fetch("address_groups", {})
         raise ArgumentError, "Invalid address group structure" unless groups.is_a?(Hash)
-        groups.each_value do |members|
-          unless members.is_a?(Array) && members.all? { |member| member.is_a?(String) && member.include?("/") && IPAddr.new(member).ipv4? }
-            raise ArgumentError, "Invalid address group members"
-          end
-        end
+        groups.each_value { |members| raise ArgumentError, "Invalid address group members" unless AclPolicy.valid_group_members?(members) }
       end
     end
   end

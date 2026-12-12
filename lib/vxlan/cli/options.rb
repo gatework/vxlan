@@ -1,12 +1,17 @@
 # frozen_string_literal: true
 
+require_relative "../safe_inspection"
+require_relative "../collector"
+require_relative "../dependencies"
+require_relative "fabric_policy"
+require "ctx_parser/immutable"
 require "ctx_cli/collection"
 require "ctx_cli/input"
 require "optparse"
 require "ctx_cli/options"
 require "ctx_cli/terminal"
 require "ctx_cli/initializer"
-gem "net-connector", ">= 0.21.0", "< 0.23"
+gem "net-connector", *Vxlan::Dependencies::NET_CONNECTOR
 require "net/connector/inventory/filters"
 require "yaml"
 require "ipaddr"
@@ -15,6 +20,8 @@ module Vxlan
   module CLI
     # 采集入口的公开参数；凭据始终留在环境中，不传入解析库或 YAML。
     class Options
+      include SafeInspection
+
       FIELDS = (%w[fabric fabric_policy devices netdisco inventory netdisco_config parallel directory dimensions ssh] + Net::Connector::Inventory::Filters::FIELDS).freeze
       SSH_FIELDS = %w[port command_timeout login_timeout host_key_policy known_hosts].freeze
       SSH_DEFAULTS = { "host_key_policy" => "strict", "command_timeout" => 60, "login_timeout" => 15 }.freeze
@@ -67,7 +74,7 @@ module Vxlan
         @environment = @files.environment
         @config, @env_file = @files.config, @files.env_file
       rescue LoadError
-        raise LoadError, "Collection configuration requires net-connector >= 0.21.0; reading .env also requires dotenv", cause: nil
+        raise LoadError, "Collection configuration requires net-connector #{Dependencies::NET_CONNECTOR.join(", ")}; reading .env also requires dotenv", cause: nil
       end
 
       # 公共与专用文件先合并，进程值和 CLI 最后覆盖；数组不追加设备。
@@ -91,13 +98,7 @@ module Vxlan
         @values = Net::Connector::Config.merge(defaults, file_defaults, data, process, @overrides)
         validate!
         netdisco_settings if dynamic_inventory?
-        @fabric_policy = nil
-        if values["fabric_policy"]
-          raise ArgumentError, "fabric_policy must be a path" unless values["fabric_policy"].is_a?(String)
-          policy = YAML.safe_load(CtxCli::Input.read(path: values["fabric_policy"]), aliases: false)
-          Vxlan::Fabric::Scope.new(policy)
-          @fabric_policy = CtxParser::Immutable.copy(policy)
-        end
+        @fabric_policy = values.key?("fabric_policy") ? FabricPolicy.read(values.fetch("fabric_policy")) : nil
         self
       rescue Psych::Exception
         raise ArgumentError, "Invalid YAML or disallowed types", cause: nil
@@ -107,7 +108,7 @@ module Vxlan
       def sources = @files.sources
 
       # 来源选择与默认参数分开；共同 Netdisco 配置不会改写显式静态清单。
-      def dynamic_inventory? = values["netdisco_config"] || values.key?("netdisco") || values.key?("inventory")
+      def dynamic_inventory? = values["netdisco_config"].is_a?(String) || values.key?("netdisco") || values.key?("inventory")
 
       # 凭据使用本批有效环境，公共环境值按相同优先级交给原生 Settings。
       def netdisco_settings
@@ -153,7 +154,7 @@ module Vxlan
           source["VXLAN_PARALLEL"] || source["NC_PARALLEL"]
         end
         overrides_parallel = @overrides.key?("parallel") || parallel_source&.fetch("VXLAN_PARALLEL", nil)
-        document = overrides_parallel ? values : values.reject { |key, _| key == "parallel" }
+        document = overrides_parallel ? values : values.except("parallel")
         template = template.lines("\n").select { |line| line.start_with?("#") }.join("") +
           Net::Connector::Config.dump(document, name: "vxlan", path: config)
         { config => template, env_file => File.read(File.join(__dir__, "templates/env.example")) }.each do |path, body|
@@ -168,6 +169,11 @@ module Vxlan
         @files.load
         @config, @env_file = @files.config, @files.env_file
         return false unless @files.missing?
+        handle_missing_configuration(input: input, error: error)
+      end
+
+      # missing? 为 ctx_cli 的适配入口，终端确认及初始化副作用集中在这里。
+      def handle_missing_configuration(input:, error:)
         terminal = CtxCli::Terminal.new(input: input, out: error)
         if terminal.tty? && flags[:interactive] != false
           answer = terminal.question("Configuration does not exist: #{config}; create configuration and environment templates? [y/N] ")
@@ -178,6 +184,7 @@ module Vxlan
         end
         raise ArgumentError, "Configuration does not exist: #{config}; run --init and fill in devices, or select configuration with --config"
       end
+      private :handle_missing_configuration
 
       # 公开配置输出与实际清单复用身份预检，不读取远端清单。
       def normalize_devices(rows)
@@ -216,7 +223,8 @@ module Vxlan
         end
         host = IPAddr.new(row.fetch("host")).to_s
         %w[name model].each { |key| raise ArgumentError, "Device #{key} must be a nonempty string" if row.key?(key) && !row[key].nil? && (!row[key].is_a?(String) || row[key].strip.empty?) }
-        { "platform" => "cisco_nxos", "host" => host, "name" => row["name"] || host, "model" => row["model"] }.freeze
+        # 调度和连接器工厂都会拿到设备记录。只冻结外层 Hash 仍允许改写地址与名称。
+        CtxParser::Immutable.copy("platform" => "cisco_nxos", "host" => host, "name" => row["name"] || host, "model" => row["model"])
       rescue IPAddr::Error
         raise ArgumentError, "Invalid device host", cause: nil
       end

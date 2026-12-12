@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "../change_plan"
+
 module Vxlan
   class ChangePlan
     # 仅为空 SVI 补齐同业务网关，不替换已有地址或租户身份。
@@ -15,21 +17,21 @@ module Vxlan
       end
 
       def render
-        [ [ "configure terminal", "interface #{interface}", "  ip address #{@change['address']}", "end" ],
-          [ "configure terminal", "interface #{interface}", "  no ip address #{@change['address']}", "end" ] ]
+        [ [ "configure terminal", "interface #{svi_name}", "  ip address #{@change['address']}", "end" ],
+          [ "configure terminal", "interface #{svi_name}", "  no ip address #{@change['address']}", "end" ] ]
       end
 
       def eligible_state?(config)
         svi = mapped_svi(config)
-        svi && gateway_context?(config) && svi.fetch("addresses", []).empty?
+        svi && gateway_context?(config) && svi["addresses"] == []
       end
 
       def target_state?(config)
-        gateway_context?(config) && config.dig("interfaces", interface, "addresses") == [ @change["address"] ]
+        gateway_context?(config) && config.dig("interfaces", svi_name, "addresses") == [ @change["address"] ]
       end
 
-      def remove_changed_fields(context)
-        context.dig("interfaces", interface)&.delete("addresses")
+      def remove_changed_fields!(context)
+        context.dig("interfaces", svi_name)&.delete("addresses")
       end
     end
   end

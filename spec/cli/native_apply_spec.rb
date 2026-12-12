@@ -30,7 +30,8 @@ RSpec.describe "Native interactive configuration boundary" do
           print(mode ? "LEAF(config)#" : "LEAF#")
         end
       RUBY
-      [ RbConfig.ruby, "--disable-gems", "-e", program ]
+      # 保持真实连接器与超时，仅隔离模拟设备的宿主环境。
+      [ RbConfig.ruby, "--disable=rubyopt,gems", "-e", program ]
     end
   end
 
@@ -38,6 +39,37 @@ RSpec.describe "Native interactive configuration boundary" do
     stream = StringIO.new(text.dup)
     stream.define_singleton_method(:tty?) { true }
     stream
+  end
+
+  it "requires a single completed step that belongs to the command on the borrowed session" do
+    native = double("native", connected?: true)
+    session = Vxlan::CLI::ApplySession.new(native)
+    expected = double(command: double(text: "end"))
+    wrong = double(command: double(text: "exit"))
+    [ [], [ wrong ], [ expected, expected ] ].each do |steps|
+      allow(native).to receive(:execute_command).and_return(double(success?: true, steps: steps))
+      expect { session.write("end") }.to raise_error(TypeError)
+    end
+    allow(native).to receive(:execute_command).and_return(double(success?: false, steps: []))
+    expect { session.write("end") }.to raise_error(IOError, "Device command is unconfirmed")
+    expect(native).to have_received(:execute_command).exactly(4).times
+  end
+
+  it "refuses to use a transport-complete record without a unique complete configuration review" do
+    native = double("native", connected?: true)
+    allow(native).to receive(:execute_command) do |command, **_options|
+      double(success?: true, steps: [ double(command: double(text: command)) ])
+    end
+    capture = double(success?: true, body: "hostname LEAF\n")
+    allow(CtxDriver::Reader).to receive(:new).and_return(double(read: capture))
+    parser = Vxlan::Config.new
+    complete = parser.parse(capture.body, complete: true)
+    allow(Vxlan::Config).to receive(:new).and_return(parser)
+    session = Vxlan::CLI::ApplySession.new(native)
+    [ [], [ {} ], [ { review_status: :partial } ], [ { review_status: "complete" } ], complete.records * 2 ].each do |records|
+      allow(parser).to receive(:parse).and_return(complete.with(records: records))
+      expect { session.read_configuration }.to raise_error(ArgumentError, "Configuration evidence is incomplete")
+    end
   end
 
   it "uses the installed connector for mode changes, leased execution, readback and closure" do

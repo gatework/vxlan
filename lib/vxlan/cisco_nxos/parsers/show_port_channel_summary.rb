@@ -33,7 +33,7 @@ module Vxlan
               totals << match[1].to_i
               previous = nil
             elsif !line.match?(/\A(?:Flags:\s+D - Down\s+P - Up in port-channel \(members\)|I - Individual\s+H - Hot-standby \(LACP only\)|s - Suspended\s+r - Module-removed|b - BFD Session Wait|S - Switched\s+R - Routed|U - Up \(port-channel\)|p - Up in delay-lacp mode \(member\)|M - Not in use\. Min-links not met)\z/)
-              unparsed_records(number)
+              record_unparsed_row(number)
               previous = nil
             end
             previous = nil if @issues.size > issue_count

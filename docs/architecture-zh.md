@@ -39,13 +39,19 @@ CLI Options：配置 + 本批有效环境 + 显式 Fabric 策略
 
 解析状态可以可变；对外交付的 Observation/Snapshot 深复制并冻结事实。解析器使用 Symbol 键，报告和计划使用 JSON 字符串键；审查输入是保存后的设备文档。不要把解析状态、报告文档和执行计划混用。
 
-子职责的目录与常量对应：`cli/review/report.rb` 定义 `CLI::Review::Report`，`cli/review/fabric.rb` 定义 `CLI::Review::Fabric`，`cli/connector.rb` 定义 `CLI::Connector`。审查模块编排业务产物，`CLI::Report` 拥有批次目录与原子发布；采集连接适配器拥有设备会话。新增子职责沿用这一归属关系，测试目录跟随实现目录组织。
+子职责的目录与常量对应。`CLI::Report` 持有公共 `CtxRunner::Report` 和领域 `CLI::ReviewPublisher`，前者管理私有存储、检查点及发布恢复，后者合并建议并组织本次批次的产物。`CLI::Review::Report` 与 `CLI::Review::Fabric` 只格式化显式传入的数据。宿主通过 `CLI::Report` 调用 `build_review`、`write_review`、`finish_review` 与 `fabric_text`，无需混入内部模块。`CLI::Connector` 保持采集会话的生命周期，`CLI::ApplySession` 适配单项变更的读写回执。
+
+原先直接混入格式化模块的宿主应持有一个批次对应的 `CLI::Report` 实例，用它调用上述入口和 `review_collected_fabric`。`display_fabric_value` 已改为私有方法。需要完整文本时调用 `fabric_text(audit, documents)`，需要单项值时从审查结果的 `:findings` 读取结构化证据。
+
+`Fabric::Review` 每次调用创建独立的 `ReviewContext`，由 `GatewayReview`、`AclReview` 和 `SubnetReview` 分别处理网关与关联、ACL 及跨 VNI 网段重叠。角色上下文只在本次审查内共享输出。导出结果与输入容器解除共享并深冻结，读取未命中主机可用 `result[:device_items].fetch(host, [])`。
 
 ## 采集和配置来源
 
 参数优先级统一为命令行 > 进程环境 > YAML > `.env` > 内置默认值。文件按系统目录、用户配置目录、脚本目录、启动目录、显式文件逐层覆盖，数组整体替换，文件中的相对路径以各自来源目录为准。`.env` 合并到本批独立环境；凭据、Netdisco 与参数共享该有效环境，不改写调用者 ENV。Fabric 策略在连接前验证并固定，文件中途改变不影响本批。
 
-静态设备和 Netdisco 来源互斥；先统一校验设备身份、筛选与重复地址，再连接。不同设备并行，同设备命令串行。`Collector#collect` 通过注入的连接器拥有开关会话流程；`collect_session` 借用已有会话，由调用者负责生命周期。原生适配器在操作租约内执行，核心库不实现 SSH、提示符或重连。
+静态设备和 Netdisco 来源互斥。先统一校验设备身份、筛选与重复地址，再连接。不同设备并行，同设备命令串行。`Collector` 在读取平台或回调任何连接器方法前固定目标、Fabric、型号和维度。`collect` 通过注入的连接器执行开关会话流程，`collect_session` 借用已有会话，由调用者负责生命周期。原生适配器在操作租约内执行，核心库不实现 SSH、提示符或重连。
+
+`CLI::Collect` 交给 `connector_factory` 的设备身份和共享 SSH 参数值已经深冻结。工厂可以在本次调用独有的参数 Hash 里替换选项。需要修改字符串时先复制，避免更改批次登记的地址或其他设备的凭据。`CLI::Connector` 在构造时固定目标和登录参数。如另传 `:host`，必须与设备地址一致。传输对象、日志器和事件回调仍使用调用方提供的实例。
 
 注入连接器必须只回调一次会话。重复回调不会重采或覆盖首次事实，批次记录 `session_reentered` 并保持失败；没有回调记录 `session_not_opened`。
 
@@ -55,7 +61,7 @@ CLI Options：配置 + 本批有效环境 + 显式 Fabric 策略
 
 业务身份是显式 Fabric、角色和已部署 VNI。Leaf 与 Border 分别比较，Spine 出现业务承载时提示角色冲突。VLAN/NVE/EVPN 任一事实均可证明业务已开始部署；缺环节不等于未部署。未部署设备只列覆盖差异，不自动铺开业务。
 
-本机建议、Fabric 审查与执行计划统一通过 `Config::Evidence.complete_record(document)` 取得配置。外层 complete 不能覆盖记录层 partial、缺少审查状态或多份配置的歧义；这些情况明确生成补采任务。离线入口还校验规范主机地址及快照目标，避免不同身份写入同一设备方案。
+本机建议、Fabric 审查与执行计划通过 `Config::Evidence.complete_record(document)` 取得已保存的配置。采集与执行回读通过 `Config::Evidence.complete_observation_record(observation)` 校验尚未序列化的记录。两个入口都要求外层完整、恰有一条记录且内层配置审查完成。缺少审查状态、部分解析或多份配置都需要补采。离线入口还校验规范主机地址及快照目标，避免不同身份写入同一设备方案。
 
 ACL 比较包含方向、有序规则及引用地址组成员；保持相对顺序的重新编号和 remark 不改变转发语义。重复或非法序号不能得到策略身份。`AclPolicy.resolve` 对完整已知规则返回不可变值，对未知规则或依赖返回 nil；明确的空 ACL 与未知策略分别表达。缺失、空组、未知依赖不能证明策略一致。`portgroup`、`object-group` 与 `time-range` 的依赖尚未建模，引用这些依赖的 ACL 即使文本相同也会报告依赖未验证，并阻断自动候选。同名不同内容保留为待决，少数节点有 ACL 也不能推导多数节点应该撤销保护。补建 ACL 还需检查其他接口的既有引用，防止单项操作激活共享定义。
 
@@ -92,6 +98,6 @@ ACL 比较包含方向、有序规则及引用地址组成员；保持相对顺�
 - `bundle exec rake`：解析、生命周期、CLI、审查、建议、交互执行、报告故障与取消测试，代码检查及离线示例。
 - `bundle exec ruby script/verify_contracts.rb`：隔离副本中的定向契约变异，原工作树不被修改。
 - `bundle exec ruby -Ilib benchmark/tables.rb`：多规模本地解析及引用构建。
-- `bundle exec rake build` 与 `bundle exec ruby script/verify_package.rb pkg/vxlan-*.gem`：包内容、独立安装、正式命令与离线报告布局。
+- `bundle exec rake build` 后，在 Bundler 外运行 `ruby script/verify_package.rb pkg/vxlan-VERSION.gem`，核对包内容、独立安装、正式命令与离线报告布局。未发布依赖的参数顺序见[发布说明](release.md)。
 
 本地 PTY 和合成回执验证连接器及失败边界，不等于真实设备写入测试。实机只读配置重采、历史运行表重放、合成测试分别记录来源与时间，不能相互替代。

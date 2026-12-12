@@ -34,11 +34,11 @@ module Vxlan
               next
             end
             unless row
-              unparsed_records(number)
+              record_unparsed_row(number)
               next
             end
             case line
-            when /\A--More--/i then unparsed_records(number)
+            when /\A--More--/i then record_unparsed_row(number)
             when /\ASystem Name:\s*(\S.*)\z/i then assign_field(row, :remote_name, $1, number)
             when /\AInterface address\(es\):(?:\s+\d+)?\z/i then scope = :interface_addresses
             when /\AMgmt address\(es\):(?:\s+\d+)?\z/i then scope = :management_addresses
@@ -47,7 +47,7 @@ module Vxlan
               if %i[interface_addresses management_addresses].include?(scope) && ip_address?(value)
                 row[scope] << IPAddr.new(value).to_s
               else
-                unparsed_records(number)
+                record_unparsed_row(number)
               end
             when /\APlatform:\s*(.+?),\s*Capabilities:\s*(.+)\z/i
               platform, capabilities = $1, $2
@@ -74,7 +74,7 @@ module Vxlan
               assign_field(row[:attributes], $1.downcase.tr(" ", "_").to_sym, $2, number)
               scope = nil
             else
-              scope == :version ? row[:version] = [ row[:version], line ].reject(&:empty?).join("\n") : unparsed_records(number)
+              scope == :version ? row[:version] = [ row[:version], line ].reject(&:empty?).join("\n") : record_unparsed_row(number)
             end
           end
           @rows << row if row

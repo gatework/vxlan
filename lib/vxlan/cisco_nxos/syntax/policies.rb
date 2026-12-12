@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "ipaddr"
+require_relative "../syntax"
+
 module Vxlan
   module CiscoNxos
     module Syntax
@@ -14,7 +17,7 @@ module Vxlan
             match = /\A(\d+) (host )?(\S+)\z/.match(child.text)
             next issue(child) unless match
             sequence = integer(match[1], 1..4_294_967_295)
-            raise ArgumentError if sequences.key?(sequence)
+            raise InvalidValue if sequences.key?(sequence)
             sequences[sequence] = true
             value = match[3]
             value = "#{ip_address(value)}/32" if match[2]
@@ -27,22 +30,22 @@ module Vxlan
         def prefix_list(block, lists, family:)
           return ignore(block) if /\A(?:ip|ipv6) prefix-list \S+ description .+\z/.match?(block.text)
           match = /\A(?:ip|ipv6) prefix-list (\S+) seq (\d+) (permit|deny) (\S+)(?: ge (\d+))?(?: le (\d+))?\z/.match(block.text)
-          raise ArgumentError unless match
+          raise InvalidValue unless match
           sequence = integer(match[2], 1..4_294_967_295)
           collection = family == "ipv6" ? :ipv6_prefix_lists : :prefix_lists
           entries = (lists[match[1]] ||= [])
-          policy_entry(collection, match[1], sequence, entries, block) do
+          policy_entry(block, collection: collection, name: match[1], sequence: sequence, entries: entries) do
             subnet = network_prefix(match[4], family: family)
             length, width = IPAddr.new(subnet).prefix, family == "ipv6" ? 128 : 32
             ge, le = match[5]&.to_i, match[6]&.to_i
-            raise ArgumentError if (ge && !(length..width).cover?(ge)) || (le && !((ge || length)..width).cover?(le))
+            raise InvalidValue if (ge && !(length..width).cover?(ge)) || (le && !((ge || length)..width).cover?(le))
 
             { sequence: sequence, action: match[3], prefix: subnet, ge: ge, le: le }
           end
         end
 
         # 用固定槽位排除冲突序号，避免反复扫描或移动整个策略数组。
-        def policy_entry(collection, name, sequence, entries, block)
+        def policy_entry(block, collection:, name:, sequence:, entries:)
           key = [ collection, name, sequence ]
           if (previous = @policy_sequences[key])
             entries[previous.fetch(:index)] = nil
@@ -86,17 +89,6 @@ module Vxlan
             end
           end
           values
-        end
-
-        # 归一化已配置的网络前缀及所属地址族。
-        def network_prefix(value, family: nil)
-          unless value.is_a?(String) && /\A[0-9a-f:.]+\/\d+\z/i.match?(value)
-            raise ArgumentError, "A network prefix is required"
-          end
-          network = IPAddr.new(value)
-          raise ArgumentError if family == "ipv4" && !network.ipv4? || family == "ipv6" && !network.ipv6?
-
-          "#{network}/#{network.prefix}"
         end
       end
     end

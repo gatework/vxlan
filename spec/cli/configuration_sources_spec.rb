@@ -30,6 +30,7 @@ RSpec.describe "VXLAN shared configuration sources" do
     expect(result.sources.fetch("configuration_files")).to eq([ path ])
     expect(result.sources.fetch("fields").fetch("/parallel")).to eq(path)
     expect(result.values.fetch("devices")).to eq([])
+    expect(result.dynamic_inventory?).to be(false)
   end
 
   it "keeps shared concurrency live after initialization and allows an explicit YAML override" do
@@ -104,6 +105,7 @@ RSpec.describe "VXLAN shared configuration sources" do
     File.write(inventory, YAML.dump("netdisco" => { "url" => "https://yaml.example.test", "cache_directory" => "cache" }))
     File.write(File.join(@user, "vxlan.yml"), YAML.dump("netdisco_config" => inventory))
     result = options(env: { "ND_URL" => "https://process.example.test", "ND_API_KEY" => "fixture-only-key" }).load
+    expect(result.dynamic_inventory?).to be(true)
     File.write(inventory, "invalid: changed mid-batch")
     preview = result.public_values.fetch("inventory_configuration")
     expect(Net::Connector::Netdisco::Inventory::HTTP).to receive(:new).with(hash_including(api_key: "fixture-only-key")).and_call_original

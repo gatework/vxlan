@@ -21,7 +21,7 @@ gem "vxlan"
 
 Then run `bundle install`, or install directly with `gem install vxlan`. The require path is `vxlan` and the public namespace is `Vxlan`; package names and Ruby namespaces are intentionally separate.
 
-Internal runtime dependencies: [`ctx_parser`](https://github.com/gatework/ctx_parser), [`ctx_driver`](https://github.com/gatework/ctx_driver), [`ctx_runner`](https://github.com/gatework/ctx_runner), [`ctx_cli`](https://github.com/gatework/ctx_cli). The gemspec leaves their versions unconstrained; applications should commit a verified `Gemfile.lock` for reproducible deployments. No Rails boot or sibling checkout paths are required.
+Internal runtime dependencies: [`ctx_parser`](https://github.com/gatework/ctx_parser), [`ctx_driver`](https://github.com/gatework/ctx_driver), [`ctx_runner`](https://github.com/gatework/ctx_runner), [`ctx_cli`](https://github.com/gatework/ctx_cli). The gemspec requires compatible 0.5.x releases. Commit a verified `Gemfile.lock` in the host application for reproducible deployments. No Rails boot or sibling checkout paths are required.
 
 Release artifacts and checksums are available from [GitHub Releases](https://github.com/gatework/vxlan/releases). Check [RubyGems](https://rubygems.org/gems/vxlan) for published versions.
 
@@ -59,7 +59,7 @@ The gem installs `vxlan`; its implementation lives in `lib/vxlan/cli/`. The scri
 ```sh
 gem install vxlan
 # Optional dependencies for live collection and .env files:
-gem install net-connector -v '~> 0.18.0'
+gem install net-connector -v '>= 0.21.0, < 0.23'
 vxlan --help
 vxlan collect --init --non-interactive
 vxlan collect --inventory-only
@@ -78,7 +78,9 @@ Complete transport is necessary but insufficient for complete parsing: unknown s
 
 `Collector#collect_session(session:, target:, fabric_key:, platform: :cisco_nxos, model: nil, dimensions:)` borrows an already opened driver session (including the optional native adapter) without opening, closing, escalating privilege or retrying it. When configuration is selected, it is read before dimensions that depend on it; result order still matches the requested dimensions.
 
-The collector copies target identity, fabric identity, and dimension selection before opening the connection. `Observation` names must be symbols; each `Snapshot` dimension must hold an `Observation` with a matching name. Both objects use their metadata-only `inspect` representation for string interpolation.
+The collector captures the target, Fabric identity, model and selected dimensions before the first connector callback, including `platform`. Use symbol names for `Observation` and match each name to its `Snapshot#observations` key. Pass a `Time` for `Snapshot#observed_at`. The objects omit raw evidence from inspection, interpolation and pretty printing.
+
+`Fabric::Review#call` returns a deeply frozen result for that invocation. Use `result.fetch(:device_items).fetch(host, [])` for devices with no recommendations. Copy the parts you need to edit. `ChangePlan.build` raises `ChangePlan::InvalidChange` (an `ArgumentError`) for invalid input. `ChangePlan.candidate` returns `nil` for invalid changes or unmet prerequisites and propagates unexpected implementation errors.
 
 Conflicting singleton configuration values are excluded and reported as partial evidence, including interface, NVE, routing, VRF, and vPC settings. An interface with a conflicting VRF, or a BGP neighbor or template with conflicting settings, is excluded before deriving addresses or inherited facts; unresolved peer templates produce no neighbor projection. Unsupported routing nesting stays partial. Runtime output containing pagination or terminal editing controls returns `partial` with no records because its row boundaries cannot be trusted. Port-channel member conflicts are excluded across both wrapped lines and separate groups.
 
@@ -106,7 +108,7 @@ Repeated prefix-list or route-map sequence identities are excluded within their 
 
 Name shared classes by their responsibility and use the namespace for platform context. Preserve filenames and class names that directly match device commands.
 
-`CiscoNxos::ConfigurationState` holds mutable facts during a single parse and reduces them through `finalize_facts`; `Vxlan::Config` is the public parsing entry point. Internal method names distinguish parsing (`parse_next_hops`), diagnostics (`unparsed_records`), and conflict exclusion (`exclude_ambiguous_records!`, which removes every record with a repeated identity).
+`CiscoNxos::ConfigurationState` holds mutable facts during a single parse and reduces them through `finalize_facts`; `Vxlan::Config` is the public parsing entry point. Internal method names distinguish parsing (`parse_next_hops`), diagnostics (`record_unparsed_row`), and conflict exclusion (`exclude_ambiguous_records!`, which removes every record with a repeated identity).
 
 ```sh
 bundle install
@@ -120,6 +122,8 @@ bundle exec rake build
 Use the declared minimum Ruby version for compatibility checks. Document source methods and non-obvious business logic in concise Chinese, preserve public return/error contracts, and never add raw device captures or credentials to examples, fixtures, logs, or release archives.
 
 Run `bundle exec ruby -Ilib benchmark/tables.rb` to compare local parsing and reference-building costs for 500, 2,000, and 5,000 entries. Each case checks its result and reports the fastest of three samples plus allocated objects. These synthetic measurements do not measure device or network performance.
+
+Run `bundle exec ruby -Ilib benchmark/fabric.rb` for end-to-end Fabric checks with up to 3,000 referenced address groups. See the [release guide](docs/release.md) for offline installation checks with candidate gems.
 
 ## Release
 
@@ -150,10 +154,10 @@ Offline review requires `snapshot.target.host` to match the canonical device hos
 
 Dynamic inventory uses `Netdisco::Catalog`. Any duplicate row for a selected address, including another platform, prevents connection; excluded conflicts retain safe diagnostics. `NC_<PLATFORM>_ENABLE_PASSWORD` takes precedence over `NC_ENABLE_PASSWORD`.
 
-本次契约升级要求重新生成旧报告和计划；Ruby 快照使用 `observations`、`collection_status` 和 `Time`，JSON 通过 `CtxRunner::Document` 输出 UTC ISO8601（解析基础库仅提供 `Result`）。跨模块约定见 [ctx_runner 契约迁移](https://github.com/gatework/ctx_runner/blob/main/docs/contracts-2026-10-29.md)。
+Snapshots represent timestamps as `Time` objects. `CtxRunner::Document` serializes them as UTC ISO 8601 strings.
 
 ## Domain contract migration (2026-10-30)
 
-Adopt schema 4 Target/Source contracts and shared configuration read/write sessions. Validate target platform before opening a connector. Normalize BGP to `peer_address`, `afi_safi`, `received_prefixes` and symbolic states; CDP uses `local_interface`, `remote_interface`, `remote_name`. Require connector 0.21 for collection. See the [schema 4 migration and module contracts](https://github.com/gatework/ctx_runner/blob/main/docs/contracts-2026-10-30.md). Regenerate old collection reports and change plans; changing only their version number is not supported.
+Adopt schema 4 Target/Source contracts and shared configuration read/write sessions. Validate target platform before opening a connector. Normalize BGP to `peer_address`, `afi_safi`, `received_prefixes` and symbolic states; CDP uses `local_interface`, `remote_interface`, `remote_name`. Collection supports net-connector 0.21.x and 0.22.x. See the [schema 4 migration and module contracts](https://github.com/gatework/ctx_runner/blob/main/docs/contracts-2026-10-30.md). Regenerate old collection reports and change plans; changing only their version number is not supported.
 
 Platform profiles use ctx_parser 0.5 `Commands` declarations. Replace `Profile::COMMANDS` / `Profile::PARSERS` with `Profile::DECLARATIONS.by_dimension` / `.parsers`; instance query methods remain available. See the [parser 0.5 migration](https://github.com/gatework/ctx_parser/blob/main/docs/contracts-0.5.md).

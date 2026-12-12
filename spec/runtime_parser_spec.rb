@@ -261,10 +261,30 @@ RSpec.describe Vxlan::RuntimeParser do
     rows = observation.records.to_h { |row| [ row[:interface], row ] }
     expect(rows["mgmt0"]).to include(vrf: "management", mtu: 1500)
     expect(rows["Eth1/1"][:reason]).to eq("XCVR not inserted")
+    expect(rows["Eth1/1"]).to include(port_channel: "--")
+    expect(rows["Po101"]).to include(protocol: "LACP")
+    %w[ETHERNET ethernet].each do |header|
+      variant = text.sub("Ethernet VLAN", "#{header} VLAN").sub("Port-channel VLAN", "PORT-CHANNEL VLAN")
+      expect(parse(:interfaces, variant).records).to eq(observation.records)
+    end
     expect(rows["Lo0"][:description]).to eq("backup down interface")
     expect(rows["Eth1/2"]).to include(name: "backup up link", state: "down", vlan: "routed")
     expect(parse(:interfaces, text.sub("1000 1500", "1000 broken")).status).to eq(:partial)
     expect(parse(:interfaces, text.sub("Status IP Address", "Status Unknown")).status).to eq(:partial)
+  end
+
+  it "reads the management status from its column even when the VRF name is a state word" do
+    text = "Port VRF Status IP Address\nmgmt0 down up 192.0.2.1\n"
+    result = parse(:interfaces, text)
+    expect(result).to be_complete
+    expect(result.records).to contain_exactly(include(interface: "mgmt0", vrf: "down", state: "up"))
+    expect(parse(:interfaces, text.sub("down up", "down unknown"))).not_to be_complete
+  end
+
+  it "does not turn an internal EVPN decoder argument error into an unparsed row" do
+    decoder = Vxlan::CiscoNxos::Parsers::ShowL2routeEvpnMacAll.new
+    allow(decoder).to receive(:parse_next_hops).and_raise(ArgumentError, "bad decoder arguments")
+    expect { decoder.parse(fixture(:l2route_macs), complete: true) }.to raise_error(ArgumentError, "bad decoder arguments")
   end
 
   it "retains wrapped port-channel members, empty groups and routed MAC destinations" do

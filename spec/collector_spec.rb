@@ -82,6 +82,59 @@ RSpec.describe Vxlan::Collector do
     expect(result.observations.fetch(:port_channels).issues).to eq([ { code: :port_channels_not_configured } ])
   end
 
+  it "queries vPC when a feature or an interface contradicts an absent domain" do
+    outputs["show vpc brief"] = ""
+    [ "feature VPC", "interface port-channel4\n  vpc 4", "interface port-channel5\n  vpc peer-link" ].each do |setting|
+      outputs["show running-config"] = "hostname LEAF\n#{setting}\nend\n"
+      result = collect(:configuration, :vpc)
+      expect(result.observations.fetch(:configuration)).to be_complete
+      expect(result.observations.fetch(:vpc).status).to eq(:partial), setting
+    end
+    expect(session).to have_received(:send_commands).with([ "show vpc brief" ]).exactly(3).times
+  end
+
+  it "keeps a blank port-channel response incomplete when a bundle or subinterface is present" do
+    outputs["show port-channel summary"] = ""
+    %w[Po1 port-channel6.12].each do |name|
+      outputs["show running-config"] = "hostname LEAF\ninterface #{name}\nend\n"
+      result = collect(:configuration, :port_channels)
+      expect(result.observations.fetch(:configuration)).to be_complete
+      expect(result.observations.fetch(:port_channels).status).to eq(:partial), name
+    end
+  end
+
+  it "owns selection and nested identity before asking an external connector for its platform" do
+    fabric = +"LAB"
+    dimensions = %i[port_channels configuration]
+    model = +"N9K"
+    allow(connector).to receive(:platform) do
+      fabric.clear
+      target[:host].replace("192.0.2.99")
+      model.clear
+      dimensions.clear
+      :cisco_nxos
+    end
+    snapshot = collector.collect(connector: connector, target: target, fabric_key: fabric, dimensions: dimensions, model: model)
+    expect(snapshot.target.host).to eq("192.0.2.10")
+    expect(snapshot.fabric_key).to eq("LAB")
+    expect(snapshot.observations.keys).to eq(%i[port_channels configuration])
+    expect(snapshot).to be_complete
+    expect(session).to have_received(:send_commands).with([ "show port-channel summary" ]).once
+    expect(dimensions).to be_empty
+  end
+
+  it "keeps terminal damage and invalid bytes partial even when the feature is not configured" do
+    [ "\r", "\0", "\v", "\f", "\xff".b ].each do |body|
+      outputs["show nve peers"] = body
+      snapshot = collect(:configuration, :nve_peers)
+      expect(snapshot.observations.fetch(:configuration)).to be_complete
+      result = snapshot.observations.fetch(:nve_peers)
+      expect(result.status).to eq(:partial), body.inspect
+      expect(result.issues.first[:code]).to eq(body.b == "\xff".b ? :invalid_encoding : :invalid_terminal_output)
+      expect(snapshot).not_to be_complete
+    end
+  end
+
   it "retains acquired facts when closing the injected session fails" do
     allow(connector).to receive(:open) do |&operation|
       operation.call(session)

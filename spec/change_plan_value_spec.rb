@@ -37,6 +37,41 @@ RSpec.describe "Immutable business changes" do
     expect(Vxlan::ChangePlan.candidate(change, config: config).commands.last).to eq("end")
   end
 
+  it "does not silently turn unexpected argument errors into a blocked recommendation" do
+    allow(Vxlan::AclPolicy).to receive(:resolve).and_raise(ArgumentError, "implementation error")
+    expect { Vxlan::ChangePlan.candidate(change, config: config) }.to raise_error(ArgumentError, "implementation error")
+  end
+
+  it "blocks malformed nested evidence and a conflicting layer before and after a change" do
+    plan = Vxlan::ChangePlan.build(change)
+    [ { "vlan_vnis" => nil }, { "interfaces" => { "Vlan8" => nil } }, { "interfaces" => { "Vlan8" => { "acl_bindings" => nil } } },
+      { "acls" => nil }, { "address_groups" => nil }, { "review_status" => "partial" }, { "vrfs" => { "other" => { "vni" => 10008 } } },
+      { "review_findings" => [ { "code" => "vni_layer_conflict", "vni" => 10008 } ] },
+      { "nve" => { "members" => { "10008" => {} } } }, { "evpn" => { "10008" => {} } },
+      { "nve" => { "members" => { "10008" => { "associate_vrf" => true } } } }, { "evpn" => { "10008" => { "type" => "l3" } } } ].each do |invalid|
+      state = config.merge(invalid)
+      expect(plan.eligible?(state)).to be(false)
+      expect(plan.satisfied?(state, before: config)).to be(false)
+    end
+  end
+
+  it "requires an explicit empty address list and a well-formed gateway" do
+    gateway = { "kind" => "svi_gateway_add", "vlan" => 8, "vni" => 10008, "vrf" => "tenant", "address" => "192.0.2.1/24" }
+    plan = Vxlan::ChangePlan.build(gateway)
+    svi = config["interfaces"]["Vlan8"]
+    svi.merge!("vrf" => "tenant", "anycast" => true)
+    expect(plan.eligible?(config)).to be(false)
+    [ nil, "", {} ].each do |invalid|
+      svi["addresses"] = invalid
+      expect(plan.eligible?(config)).to be(false)
+    end
+    svi["addresses"] = []
+    expect(plan.eligible?(config)).to be(true)
+    expect(Vxlan::ChangePlan.candidate(gateway.merge("address" => "999.0.0.1/24"), config: config)).to be_nil
+    config["interfaces"]["Vlan9"] = { "vrf" => "tenant", "addresses" => nil }
+    expect(plan.eligible?(config)).to be(false)
+  end
+
   it "requires an eligible starting state as well as a correct readback target" do
     change["create_acl"] = false
     config["acls"] = { "protect" => change["entries"], "other" => change["entries"] }

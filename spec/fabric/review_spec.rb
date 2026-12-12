@@ -19,6 +19,110 @@ RSpec.describe "Fabric business consistency" do
     Vxlan::Fabric::Review.new(documents, { "fabrics" => { "test" => { "leaves" => documents.map { |d| d["target"]["host"] } } } }).call
   end
 
+  def record(document) = document.dig("snapshot", "observations", "configuration", "records", 0)
+
+  def candidates(*documents)
+    audit(*documents)[:device_items].values.flatten.filter_map { |item| item[:change] if item[:status] == "candidate" }
+  end
+
+  it "requires every defined policy to resolve for both ACL and VLAN inference, in every member order" do
+    a, b, c = leaf("192.0.2.1"), leaf("192.0.2.2"), leaf("192.0.2.3", acl: nil)
+    documents = [ a, b, c ]
+    documents.each do |document|
+      record(document)["acls"]["protect"][0]["expression"] = "ip addrgroup admins any"
+      record(document)["address_groups"] = { "admins" => [ "192.0.2.0/24" ] }
+    end
+    %w[svi_acl vlan_vni_add].each do |kind|
+      if kind == "vlan_vni_add"
+        record(c)["interfaces"]["Vlan8"]["acl_bindings"]["out"] = "protect"
+        record(c)["vlan_vnis"]["8"] = nil
+      end
+      documents.permutation do |order|
+        expect(candidates(*order)).to contain_exactly(include("kind" => kind))
+      end
+      groups = record(b).delete("address_groups")
+      documents.permutation do |order|
+        expect(candidates(*order)).to be_empty
+      end
+      record(b)["address_groups"] = groups
+    end
+  end
+
+  it "does not use an unattached definition as the sole source for an unresolved binding" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil)
+    record(a)["acls"].clear
+    expect(candidates(a, b)).to be_empty
+    expect(audit(a, b)[:findings]).to include(include(code: "fabric_acl_undefined"))
+  end
+
+  it "keeps incomplete NVE layer evidence visible without inferring L2 changes" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil, address: nil)
+    record(a)["nve"]["members"]["10008"].delete("associate_vrf")
+    expect(audit(a, b)[:findings]).to include(include(code: "fabric_service_incomplete", vni: 10008))
+    expect(candidates(a, b)).to be_empty
+  end
+
+  it "requires observed ACL bindings on every relevant SVI before inferring an attachment or mapping" do
+    a, b, c = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil), leaf("192.0.2.3", acl: nil)
+    record(c)["interfaces"]["Vlan8"].delete("acl_bindings")
+    expect(candidates(a, b, c)).to be_empty
+    difference = audit(a, b, c)[:findings].find { |finding| finding[:code] == "fabric_acl_binding" }
+    expect(difference[:evidence]).to include(include(host: "192.0.2.2", value: include(acl: nil)), include(host: "192.0.2.3", value: nil))
+    record(c)["vlan_vnis"]["8"] = nil
+    expect(candidates(b, c)).to be_empty
+  end
+
+  it "requires a populated Anycast identity to infer a gateway" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", address: nil)
+    [ a, b ].each { |document| record(document)["anycast_mac"] = "" }
+    expect(candidates(a, b)).to be_empty
+  end
+
+  it "uses the attached source's sequence numbers even if an equivalent unbound definition is first" do
+    a, b, c = leaf("192.0.2.1", acl: nil), leaf("192.0.2.2"), leaf("192.0.2.3", acl: nil)
+    record(a)["acls"]["protect"].each { |entry| entry["sequence"] *= 2 }
+    record(c)["acls"].clear
+    changes = candidates(a, b, c)
+    expect(changes.size).to eq(2)
+    expect(changes.map { |change| change["entries"] }.uniq).to eq([ record(b)["acls"]["protect"] ])
+  end
+
+  it "keeps missing SVI evidence distinct from a known gateway and requires a shared VRF for ACLs" do
+    a, b, c = leaf("192.0.2.1"), leaf("192.0.2.2"), leaf("192.0.2.3", acl: nil)
+    record(b)["interfaces"]["Vlan8"].delete("vrf")
+    expect(candidates(a, b, c)).to be_empty
+    record(b)["interfaces"].clear
+    result = audit(a, b, c)
+    expect(result[:findings]).to include(include(code: "fabric_gateway", evidence: include(include(host: "192.0.2.2", value: nil))))
+    expect(result[:device_items].values.flatten).not_to include(include(status: "candidate"))
+  end
+
+  it "blocks mapping, ACL and gateway changes only on the VNI claimed as both L2 and L3" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil, address: nil)
+    c, d = leaf("192.0.2.3", vni: 10009, address: "198.51.100.254/24"), leaf("192.0.2.4", vni: 10009, address: nil)
+    record(a)["vrfs"]["other"] = { "vni" => 10008 }
+    result = audit(a, b, c, d)
+    expect(result[:findings]).to include(include(code: "fabric_vni_layer_conflict", vni: 10008), include(code: "fabric_gateway", vni: 10008))
+    expect(candidates(a, b, c, d)).to contain_exactly(include("kind" => "svi_gateway_add", "vni" => 10009))
+    b = leaf("192.0.2.2")
+    record(b)["vlan_vnis"]["8"] = nil
+    expect(candidates(a, b)).to be_empty
+    record(b)["vrfs"] = record(a).delete("vrfs")
+    expect(candidates(a, b)).to be_empty
+  end
+
+  it "ignores remark references and compares address group members as sets" do
+    a, b, c = leaf("192.0.2.1"), leaf("192.0.2.2"), leaf("192.0.2.3")
+    [ a, b ].each { |doc| record(doc)["acls"]["protect"][0]["expression"] = "ip AddrGroup admins any" }
+    record(c)["acls"]["protect"][0].merge!("action" => "remark", "expression" => "ip addrgroup admins any")
+    record(a)["address_groups"] = { "admins" => %w[192.0.2.0/24 198.51.100.0/24] }
+    record(b)["address_groups"] = { "admins" => %w[198.51.100.0/24 192.0.2.0/24 192.0.2.0/24] }
+    expect(audit(a, b, c)[:findings]).not_to include(include(code: "fabric_address_group"))
+    record(b)["address_groups"].clear
+    finding = audit(a, b, c)[:findings].find { |entry| entry[:code] == "fabric_address_group" }
+    expect(finding[:evidence].map { |entry| entry[:host] }).to eq(%w[192.0.2.1 192.0.2.2])
+  end
+
   it "compares address groups only across referencing hosts and retains missing definitions in host order" do
     documents = %w[192.0.2.1 192.0.2.2 192.0.2.3].map { |host| leaf(host, acl: nil) }
     documents.each_with_index do |document, index|
@@ -59,6 +163,31 @@ RSpec.describe "Fabric business consistency" do
     expect(reviewer.call[:findings]).to be_empty
     b["snapshot"]["observations"]["configuration"]["records"][0]["acls"]["protect"][0]["action"] = "permit"
     expect(reviewer.call[:findings]).to include(include(code: "fabric_acl_content"))
+  end
+
+  it "returns a detached, read-only result without implicit host insertion" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil)
+    result = audit(a, b)
+    evidence = result[:findings].find { |entry| entry[:code] == "fabric_acl_binding" }.fetch(:evidence)
+    record(a)["acls"]["protect"].first["action"] = "permit"
+    expect(evidence.first.dig(:value, :entries, 0, "action")).to eq("deny")
+    expect(result[:device_items]["unknown"]).to be_nil
+    expect(result[:device_items].keys).to eq([ "192.0.2.2" ])
+    expect { evidence.first[:value].clear }.to raise_error(FrozenError)
+    expect { result[:device_items].clear }.to raise_error(FrozenError)
+  end
+
+  it "keeps independent roles and Fabric-wide findings scoped across multiple runs" do
+    a, b = leaf("192.0.2.1"), leaf("192.0.2.2", acl: nil)
+    c, d = leaf("192.0.2.3"), leaf("192.0.2.4", address: nil)
+    policy = { "fabrics" => { "first" => { "leaves" => %w[192.0.2.1 192.0.2.2] },
+      "second" => { "borders" => %w[192.0.2.3 192.0.2.4] }, "third" => { "spines" => %w[192.0.2.5 192.0.2.6] } } }
+    reviewer = Vxlan::Fabric::Review.new([ a, b, c, d ], policy)
+    first = reviewer.call
+    expect(first[:findings].map { |finding| finding.values_at(:fabric, :role, :code) }).to eq([
+      %w[first leaves fabric_acl_binding], %w[second borders fabric_gateway], [ "third", nil, "fabric_evidence_incomplete" ]
+    ])
+    expect(reviewer.call).to eq(first)
   end
 
   it "compares local VLAN mappings for a shared L2-only VNI without gateways" do

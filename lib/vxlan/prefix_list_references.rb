@@ -1,10 +1,14 @@
 # frozen_string_literal: true
 
+require_relative "safe_inspection"
 require_relative "bgp_neighbors"
+require_relative "routing_scopes"
 
 module Vxlan
   # 关联命名列表、route-map 选择器及所有支持的路由使用方。
   class PrefixListReferences
+    include SafeInspection
+
     # 绑定路由配置，用于解析前缀列表的使用方。
     def initialize(configuration)
       @configuration = configuration
@@ -40,7 +44,7 @@ module Vxlan
     def route_map_consumers
       result = Hash.new { |hash, key| hash[key] = [] }
       bgp = @configuration.fetch(:bgp)
-      { "default" => bgp }.merge(bgp.fetch(:vrfs, {})).each do |vrf, settings|
+      RoutingScopes.each(bgp) do |vrf, settings|
         settings.fetch(:address_families, {}).each do |family, values|
           context = { protocol: "bgp", process: bgp[:asn].to_s, vrf: vrf, address_family: family }
           add_redistribution(result, values, context)
@@ -64,7 +68,7 @@ module Vxlan
         end
       end
       @configuration.fetch(:ospf).each do |process, settings|
-        { "default" => settings }.merge(settings.fetch(:vrfs, {})).each do |vrf, values|
+        RoutingScopes.each(settings) do |vrf, values|
           add_redistribution(result, values, protocol: "ospf", process: process, vrf: vrf)
         end
       end

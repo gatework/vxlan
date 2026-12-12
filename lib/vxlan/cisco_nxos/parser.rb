@@ -89,7 +89,7 @@ module Vxlan
       end
 
       # 追加行诊断；调用方负责决定是否继续处理当前记录。
-      def unparsed_records(number)
+      def record_unparsed_row(number)
         @issues << { code: :unparsed_row, line: number }
       end
 
